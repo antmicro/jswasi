@@ -32,6 +32,7 @@ const DEFAULT_HTERM_TERMIOS: termios.Termios = {
     termios.IEXTEN |
     termios.ICANON |
     termios.ISIG,
+  cc: termios.defaultControlChars(),
 };
 
 type InitDeviceArgs = {
@@ -42,7 +43,7 @@ export type InitDriverArgs = { processManager: ProcessManager };
 
 class Hterm extends AbstractTermiosTerminal {
   constructor(public terminal: any) {
-    super({ ...DEFAULT_HTERM_TERMIOS });
+    super({ ...DEFAULT_HTERM_TERMIOS, cc: DEFAULT_HTERM_TERMIOS.cc.slice() });
     this.terminal.setInsertMode(
       (this.termios.lFlag & termios.ICANON) !== 0
     );
@@ -372,35 +373,46 @@ class VirtualHtermDescriptor extends AbstractVirtualDeviceDescriptor {
 
     switch (request) {
       case ioctlRequests.TCGETS: {
-        if (buf.byteLength < 16) break;
+        if (buf.byteLength < termios.TERMIOS_SIZE) break;
 
-        const __buf = new Int32Array(buf.buffer, buf.byteOffset);
+        const view = new DataView(buf.buffer, buf.byteOffset, termios.TERMIOS_SIZE);
 
-        __buf[0] = this.hterm.termios.iFlag;
-        __buf[1] = this.hterm.termios.oFlag;
-        __buf[2] = this.hterm.termios.cFlag;
-        __buf[3] = this.hterm.termios.lFlag;
+        view.setUint32(termios.C_IFLAG_OFFSET, this.hterm.termios.iFlag, true);
+        view.setUint32(termios.C_OFLAG_OFFSET, this.hterm.termios.oFlag, true);
+        view.setUint32(termios.C_CFLAG_OFFSET, this.hterm.termios.cFlag, true);
+        view.setUint32(termios.C_LFLAG_OFFSET, this.hterm.termios.lFlag, true);
+        view.setUint8(termios.C_LINE_OFFSET, 0);
+        for (let i = 0; i < termios.NCCS; i++) {
+          view.setUint8(termios.C_CC_OFFSET + i, this.hterm.termios.cc[i]);
+        }
+        view.setUint32(termios.ISPEED_OFFSET, termios.B38400, true);
+        view.setUint32(termios.OSPEED_OFFSET, termios.B38400, true);
 
         err = constants.WASI_ESUCCESS;
         break;
       }
       case ioctlRequests.TCSETS:
-      case ioctlRequests.TCSETSW: {
-        if (buf.byteLength < 16) break;
+      case ioctlRequests.TCSETSW:
+      case ioctlRequests.TCSETSF: {
+        if (buf.byteLength < termios.TERMIOS_SIZE) break;
 
-        const __buf = new Int32Array(buf.buffer, buf.byteOffset);
+        const view = new DataView(buf.buffer, buf.byteOffset, termios.TERMIOS_SIZE);
 
-        this.hterm.termios.iFlag = __buf[0];
-        this.hterm.termios.oFlag = __buf[1];
-        this.hterm.termios.cFlag = __buf[2];
-        this.hterm.termios.lFlag = __buf[3];
+        this.hterm.termios.iFlag = view.getUint32(termios.C_IFLAG_OFFSET, true);
+        this.hterm.termios.oFlag = view.getUint32(termios.C_OFLAG_OFFSET, true);
+        this.hterm.termios.cFlag = view.getUint32(termios.C_CFLAG_OFFSET, true);
+        this.hterm.termios.lFlag = view.getUint32(termios.C_LFLAG_OFFSET, true);
+        for (let i = 0; i < termios.NCCS; i++) {
+          this.hterm.termios.cc[i] = view.getUint8(termios.C_CC_OFFSET + i);
+        }
+
+        // TODO: flush pending input for TCSETSF
 
         this.hterm.terminal.setInsertMode(
           (this.hterm.termios.lFlag & termios.ICANON) !== 0
         );
 
         err = constants.WASI_ESUCCESS;
-
         break;
       }
       case ioctlRequests.TIOCGWINSZ: {

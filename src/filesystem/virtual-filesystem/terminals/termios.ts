@@ -114,10 +114,43 @@ export const TCIFLUSH: TcFlushMode = 0;
 export const TCOFLUSH: TcFlushMode = 1;
 export const TCIOFLUSH: TcFlushMode = 2;
 
+// Layout of struct termios (musl)
+export const TERMIOS_SIZE = 60;
+export const C_IFLAG_OFFSET = 0;
+export const C_OFLAG_OFFSET = 4;
+export const C_CFLAG_OFFSET = 8;
+export const C_LFLAG_OFFSET = 12;
+export const C_LINE_OFFSET = 16;
+export const C_CC_OFFSET = 17;
+export const ISPEED_OFFSET = 52;
+export const OSPEED_OFFSET = 56;
+
 // Termios struct allows to manipulate terminal behavior
 export type Termios = {
   iFlag: TcFlag;
   oFlag: TcFlag;
   cFlag: TcFlag;
   lFlag: TcFlag;
+  cc: Uint8Array;
 };
+
+export const NCCS = 32;
+
+export function defaultControlChars(): Uint8Array {
+  const cc = new Uint8Array(NCCS);
+  cc[VINTR] = 0x03;
+  cc[VQUIT] = 0x1c;
+  cc[VERASE] = 0x7f;
+  cc[VKILL] = 0x15;
+  cc[VEOF] = 0x04;
+  cc[VTIME] = 0;
+  cc[VMIN] = 1;
+  cc[VSTART] = 0x11;
+  cc[VSTOP] = 0x13;
+  cc[VSUSP] = 0x1a;
+  cc[VREPRINT] = 0x12;
+  cc[VDISCARD] = 0x0f;
+  cc[VWERASE] = 0x17;
+  cc[VLNEXT] = 0x16;
+  return cc;
+}

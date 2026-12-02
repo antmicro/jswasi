@@ -106,6 +106,17 @@ export const enum ioctlRequests {
   SIOCGSTAMPNS = 0x8907,
 }
 
+const CONTROL_CHARS: termios.TcSpecialCharIndex[] = [
+  termios.VINTR,
+  termios.VQUIT,
+  termios.VERASE,
+  termios.VKILL,
+  termios.VEOF,
+  termios.VSTART,
+  termios.VSTOP,
+  termios.VSUSP,
+];
+
 export type Winsize = {
   cellsWidth: number;
   cellsHeight: number;
@@ -397,6 +408,85 @@ export abstract class AbstractTermiosTerminal implements Terminal {
     }
   }
 
+  private controlCharIndex(code: number): termios.TcSpecialCharIndex {
+    for (const index of CONTROL_CHARS) {
+      const char = this.termios.cc[index];
+      // 0 means that the control character is disabled
+      if (char !== 0 && char === code) {
+        return index;
+      }
+    }
+    return -1;
+  }
+
+  private processControlChar(
+    processManager: ProcessManager,
+    index: termios.TcSpecialCharIndex,
+    char: string
+  ): void {
+    const iFlag = this.termios.iFlag;
+    const lFlag = this.termios.lFlag;
+
+    switch (index) {
+      case termios.VSTART:
+      case termios.VSTOP: {
+        if ((iFlag & termios.IXON) !== 0) {
+          // ignore for now...
+        } else {
+          this.pushDriverInputBuffer(char);
+        }
+        break;
+      }
+      case termios.VINTR:
+      case termios.VSUSP:
+      case termios.VQUIT: {
+        if ((lFlag & termios.ISIG) !== 0) {
+          if (index === termios.VINTR) {
+            if (this.foregroundPid != null) {
+              processManager.publishEvent(
+                constants.WASI_EXT_EVENT_SIGINT,
+                this.foregroundPid
+              );
+            }
+          }
+          // ignore VSUSP, VQUIT for now...
+        } else {
+          this.pushDriverInputBuffer(char);
+        }
+        break;
+      }
+      // End of file
+      case termios.VEOF: {
+        if ((lFlag & termios.ICANON) !== 0) {
+          this.flushDriverInputBuffer();
+          this.resolveUserReadRequests();
+        } else {
+          this.pushDriverInputBuffer(char);
+        }
+        break;
+      }
+      // Remove line
+      case termios.VKILL: {
+        if ((lFlag & termios.ICANON) !== 0 && (lFlag & termios.ECHOK) !== 0) {
+          // Remove all characters from driver buffer to the left from the cursor
+          this.removeFromCursorToLeft(this.driverBufferCursor);
+        } else {
+          this.pushDriverInputBuffer(char);
+        }
+        break;
+      }
+      // Remove character
+      case termios.VERASE: {
+        if ((lFlag & termios.ICANON) !== 0 && (lFlag & termios.ECHOE) !== 0) {
+          this.removeFromCursorToLeft(1);
+        } else {
+          this.pushDriverInputBuffer(char);
+        }
+        break;
+      }
+    }
+  }
+
   public processTerminalInput(
     processManager: ProcessManager,
     data: string
@@ -437,6 +527,13 @@ export abstract class AbstractTermiosTerminal implements Terminal {
         continue;
       }
 
+      const index = this.controlCharIndex(code);
+      if (index !== -1) {
+        this.processControlChar(processManager, index, data[0]);
+        data = data.slice(1);
+        continue;
+      }
+
       switch (code) {
         // 0x0a - LN
         case 0x0a: {
@@ -472,64 +569,6 @@ export abstract class AbstractTermiosTerminal implements Terminal {
             this.pushDriverInputBuffer("\r");
           }
 
-          break;
-        }
-        // 0x11 - START, 0x13 - STOP
-        case 0x11:
-        case 0x13: {
-          if ((iFlag & termios.IXON) !== 0) {
-            // ignore for now...
-          } else {
-            this.pushDriverInputBuffer(data[0]);
-          }
-          break;
-        }
-        // 0x03 - INTR, 0x1a - SUSP, 0x1c - QUIT
-        case 0x03:
-        case 0x1a:
-        case 0x1c: {
-          if ((lFlag & termios.ISIG) !== 0) {
-            if (code === 0x03) {
-              if (this.foregroundPid != null) {
-                processManager.publishEvent(
-                  constants.WASI_EXT_EVENT_SIGINT,
-                  this.foregroundPid
-                );
-              }
-            }
-            // ingore 0x1a, 0x1c for now...
-          } else {
-            this.pushDriverInputBuffer(data[0]);
-          }
-          break;
-        }
-        // EOT - end of transmission
-        case 0x04: {
-          if ((lFlag & termios.ICANON) !== 0) {
-            this.flushDriverInputBuffer();
-            this.resolveUserReadRequests();
-          } else {
-            this.pushDriverInputBuffer(data[0]);
-          }
-          break;
-        }
-        // KILL - remove line
-        case 0x15: {
-          if ((lFlag & termios.ICANON) !== 0 && (lFlag & termios.ECHOK) !== 0) {
-            // Remove all characters from driver buffer to the left from the cursor
-            this.removeFromCursorToLeft(this.driverBufferCursor);
-          } else {
-            this.pushDriverInputBuffer(data[0]);
-          }
-          break;
-        }
-        // DEL
-        case 0x7f: {
-          if ((lFlag & termios.ICANON) !== 0 && (lFlag & termios.ECHOE) !== 0) {
-            this.removeFromCursorToLeft(1);
-          } else {
-            this.pushDriverInputBuffer(data[0]);
-          }
           break;
         }
         // Start of escape sequence
