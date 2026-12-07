@@ -614,7 +614,7 @@ describe("Test WebsocketConnectionDevice", () => {
       expect(result).toStrictEqual({
         userdata,
         error: constants.WASI_EINVAL,
-        eventType: constants.WASI_EXT_NO_EVENT,
+        eventType,
         nbytes: 0n
       });
     }

@@ -415,7 +415,7 @@ export default class ProcessManager {
       this.processInfos[parentId].terminationNotifier !== null &&
       this.processInfos[parentId].terminationNotifier.obtainEvents(
         constants.WASI_EXT_EVENT_SIGINT
-      ) != constants.WASI_EXT_NO_EVENT
+      ) != constants.WASI_EXT_EVENT_NONE
     ) {
       this.terminateProcess(id, constants.EXIT_INTERRUPTED);
     } else {

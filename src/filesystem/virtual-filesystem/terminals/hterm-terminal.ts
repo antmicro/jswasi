@@ -481,7 +481,7 @@ class VirtualHtermDescriptor extends AbstractVirtualDeviceDescriptor {
         return Promise.resolve({
           userdata,
           error: constants.WASI_EINVAL,
-          eventType: constants.WASI_EXT_NO_EVENT,
+          eventType,
           nbytes: 0n,
         });
       }

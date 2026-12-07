@@ -39,7 +39,7 @@ export class EventSource
     private readonly eventMask: EventType
   ) {
     super(fs_flags, fs_rights_base, fs_rights_inheriting);
-    this.events = constants.WASI_EXT_NO_EVENT;
+    this.events = constants.WASI_EXT_EVENT_NONE;
 
     this.stopResolver = undefined;
     this.signalSub = undefined;
@@ -86,7 +86,7 @@ export class EventSource
     const buffer = new ArrayBuffer(4);
     const arr32 = new Uint32Array(buffer);
     arr32[0] = this.events;
-    this.events = constants.WASI_EXT_NO_EVENT;
+    this.events = constants.WASI_EXT_EVENT_NONE;
 
     return Promise.resolve({
       err: constants.WASI_ESUCCESS,
@@ -104,10 +104,10 @@ export class EventSource
     workerId: number
   ): Promise<PollEvent> {
     return new Promise((resolve: (event: PollEvent) => void) => {
-      if (this.events !== constants.WASI_EXT_NO_EVENT) {
+      if (this.events !== constants.WASI_EXT_EVENT_NONE) {
         resolve({
           userdata,
-          eventType: this.events,
+          eventType,
           nbytes: 4n,
           error: constants.WASI_ESUCCESS,
         });
@@ -126,7 +126,7 @@ export class EventSource
     this.events |= events & this.eventMask;
 
     if (
-      this.events !== constants.WASI_EXT_NO_EVENT &&
+      this.events !== constants.WASI_EXT_EVENT_NONE &&
       this.signalSub !== undefined
     ) {
       this.signalSub.resolve({

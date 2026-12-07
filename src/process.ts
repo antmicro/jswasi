@@ -1127,7 +1127,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         workerConsoleLog(`event_source_fd(${eventMask})`);
 
         if (
-          eventMask === constants.WASI_EXT_NO_EVENT ||
+          eventMask === constants.WASI_EXT_EVENT_NONE ||
           eventMask >= 1 << constants.WASI_EXT_EVENTS_NUM
         ) {
           return {

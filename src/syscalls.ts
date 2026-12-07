@@ -1070,7 +1070,7 @@ export default async function syscallCallback(
                     userdata: sub.userdata,
                     // TODO: Should this be EINVAL?
                     error: constants.WASI_EINVAL,
-                    eventType: constants.WASI_EXT_NO_EVENT,
+                    eventType: sub.eventType,
                     nbytes: 0n,
                   });
                 }
