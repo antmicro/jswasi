@@ -535,7 +535,7 @@ describe("Test WebsocketConnectionDevice", () => {
     }
   });
 
-  test("WebsocketConnectionDevice immediately resolves read poll when websocket is not open and there are no data to read", async () => {
+  test("WebsocketConnectionDevice immediately resolves read poll as readable when websocket is not open and there are no data to read", async () => {
 
     for (const state of [WebSocket.CLOSING, WebSocket.CLOSED]) {
       setWebsocketState(websocketMock, state);
@@ -551,9 +551,13 @@ describe("Test WebsocketConnectionDevice", () => {
       expect(result).toStrictEqual({
         userdata,
         error: constants.WASI_ESUCCESS,
-        eventType: constants.WASI_EXT_NO_EVENT,
+        eventType: constants.WASI_EVENTTYPE_FD_READ,
         nbytes: 0n
       });
+
+      let readResult = await websocketConnectionDevice.read(10);
+      expect(readResult.err).toBe(constants.WASI_ESUCCESS);
+      expect(readResult.buffer.byteLength).toBe(0);
     }
   });
 
@@ -585,8 +589,8 @@ describe("Test WebsocketConnectionDevice", () => {
       expect(connectionObject.pollQueue.length).toBe(0);
       expect(result).toStrictEqual({
         userdata,
-        error: constants.WASI_ESUCCESS,
-        eventType: constants.WASI_EXT_NO_EVENT,
+        error: constants.WASI_EPIPE,
+        eventType: constants.WASI_EVENTTYPE_FD_WRITE,
         nbytes: 0n
       });
     }
@@ -736,7 +740,7 @@ describe("Test WebsocketConnectionDevice", () => {
         userdata: BigInt(pollIds[i]),
         error: constants.WASI_ESUCCESS,
         nbytes: 0n,
-        eventType: constants.WASI_EXT_NO_EVENT,
+        eventType: constants.WASI_EVENTTYPE_FD_READ,
       });
     }
   });
@@ -775,7 +779,7 @@ describe("Test WebsocketConnectionDevice", () => {
         userdata: BigInt(pollIds[i]),
         error: constants.WASI_ECONNABORTED,
         nbytes: 0n,
-        eventType: constants.WASI_EXT_NO_EVENT,
+        eventType: constants.WASI_EVENTTYPE_FD_READ,
       });
     }
   });

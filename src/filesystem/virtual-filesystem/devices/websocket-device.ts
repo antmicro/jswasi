@@ -242,7 +242,7 @@ export class WebsocketDevice
           userdata: req.userdata,
           error: constants.WASI_ESUCCESS,
           nbytes: 0n,
-          eventType: constants.WASI_EXT_NO_EVENT,
+          eventType: req.tag,
         });
       }
     }
@@ -269,7 +269,7 @@ export class WebsocketDevice
           userdata: req.userdata,
           error: constants.WASI_ECONNABORTED,
           nbytes: 0n,
-          eventType: constants.WASI_EXT_NO_EVENT,
+          eventType: req.tag,
         });
       }
     }
@@ -369,11 +369,11 @@ export class WebsocketConnectionDevice
       // so we can compare readyState, WebSocket.CONNECTING cannot be here
       case constants.WASI_EVENTTYPE_FD_WRITE: {
         if (this.connection.socket.readyState > WebSocket.OPEN) {
-          // TODO: set POLLHUP
+          // EPIPE is reported to the process as POLLHUP
           return Promise.resolve({
             userdata,
-            error: constants.WASI_ESUCCESS,
-            eventType: constants.WASI_EXT_NO_EVENT,
+            error: constants.WASI_EPIPE,
+            eventType,
             nbytes: 0n,
           });
         }
@@ -392,7 +392,7 @@ export class WebsocketConnectionDevice
             return Promise.resolve({
               userdata,
               error: constants.WASI_ESUCCESS,
-              eventType: constants.WASI_EXT_NO_EVENT,
+              eventType,
               nbytes: 0n,
             });
           }
