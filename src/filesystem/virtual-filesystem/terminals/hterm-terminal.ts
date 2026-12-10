@@ -61,8 +61,10 @@ class Hterm extends AbstractTermiosTerminal {
 
     if (__shift === 0) return;
 
-    // CSI Ps C  Cursor Forward Ps Times (default = 1) (CUF)
-    this.terminal.io.print(`\x1b[${__shift}C`);
+    if ((this.termios.lFlag & termios.ECHO) !== 0) {
+      // CSI Ps C  Cursor Forward Ps Times (default = 1) (CUF)
+      this.terminal.io.print(`\x1b[${__shift}C`);
+    }
     this.driverBufferCursor += __shift;
   }
 
@@ -72,8 +74,10 @@ class Hterm extends AbstractTermiosTerminal {
 
     if (__shift === 0) return;
 
-    // CSI Ps D  Cursor Backward Ps Times (default = 1) (CUB)
-    this.terminal.io.print(`\x1b[${__shift}D`);
+    if ((this.termios.lFlag & termios.ECHO) !== 0) {
+      // CSI Ps D  Cursor Backward Ps Times (default = 1) (CUB)
+      this.terminal.io.print(`\x1b[${__shift}D`);
+    }
     this.driverBufferCursor -= __shift;
   }
 
@@ -83,9 +87,11 @@ class Hterm extends AbstractTermiosTerminal {
 
     if (__toRemove === 0) return;
 
-    this.terminal.cursorLeft(__toRemove);
-    // CSI Ps P  Delete Ps Character(s) (default = 1) (DCH)
-    this.terminal.io.print(`\x1b[${__toRemove}P`);
+    if ((this.termios.lFlag & termios.ECHO) !== 0) {
+      this.terminal.cursorLeft(__toRemove);
+      // CSI Ps P  Delete Ps Character(s) (default = 1) (DCH)
+      this.terminal.io.print(`\x1b[${__toRemove}P`);
+    }
     this.driverBuffer =
       this.driverBuffer.slice(0, this.driverBufferCursor - __toRemove) +
       this.driverBuffer.slice(this.driverBufferCursor);
