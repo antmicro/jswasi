@@ -155,3 +155,30 @@ describe("dirname", () => {
     expect(utils.dirname("wash")).toBe("");
   });
 });
+
+describe("nsToTimerDelay", () => {
+  test("rounds up to full milliseconds", () => {
+    expect(utils.nsToTimerDelay(0n)).toBe(0);
+    expect(utils.nsToTimerDelay(1n)).toBe(1);
+    expect(utils.nsToTimerDelay(1_000_000n)).toBe(1);
+    expect(utils.nsToTimerDelay(1_000_001n)).toBe(2);
+  });
+
+  test("does not exceed the limit of setTimeout", () => {
+    expect(utils.nsToTimerDelay(1n << 62n)).toBe(2 ** 31 - 1);
+  });
+});
+
+describe("remainingTime", () => {
+  test("returns relative timeouts unchanged", () => {
+    expect(utils.remainingTime(5n, false, 100n)).toBe(5n);
+  });
+
+  test("subtracts current time from absolute timeouts", () => {
+    expect(utils.remainingTime(105n, true, 100n)).toBe(5n);
+  });
+
+  test("returns 0 for points in time that have passed", () => {
+    expect(utils.remainingTime(50n, true, 100n)).toBe(0n);
+  });
+});

@@ -48,7 +48,7 @@ import {
 } from "./types.js";
 import ProcessManager, { DEFAULT_WORK_DIR, DescriptorEntry } from "./process-manager.js";
 import { EventSource } from "./devices.js";
-import { basename, msToNs, realpath } from "./utils.js";
+import { basename, msToNs, realpath, nsToTimerDelay } from "./utils.js";
 import { FsaFilesystem } from "./filesystem/fsa-filesystem/fsa-filesystem.js";
 
 declare global {
@@ -1042,7 +1042,7 @@ export default async function syscallCallback(
                       eventType: sub.eventType,
                       nbytes: 0n,
                     });
-                  }, Number((sub.event as ClockSub).timeout / 1000000n));
+                  }, nsToTimerDelay((sub.event as ClockSub).timeout));
                 }
               );
               break;

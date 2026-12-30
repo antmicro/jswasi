@@ -49,6 +49,25 @@ export function msToNs(ms: number): bigint {
   return ns + fracNs;
 }
 
+// setTimeout treats longer delays as 0
+const MAX_TIMER_DELAY = 2 ** 31 - 1;
+
+// Convert time to a setTimeout delay, round it up so that it never ends early
+export function nsToTimerDelay(ns: bigint): number {
+  return Math.min(Number((ns + 999_999n) / 1_000_000n), MAX_TIMER_DELAY);
+}
+
+// Time left to the end of a timeout, `timeout` is a point in time if it is
+// absolute or a duration otherwise
+export function remainingTime(
+  timeout: bigint,
+  absolute: boolean,
+  now: bigint
+): bigint {
+  if (!absolute) return timeout;
+  return timeout > now ? timeout - now : 0n;
+}
+
 export function now(clockId: number, cpuTimeStart: bigint): bigint {
   switch (clockId) {
     case constants.WASI_CLOCK_MONOTONIC:

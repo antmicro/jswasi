@@ -1833,7 +1833,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     // it can hold up to nSubscriptions events
     const eventBuf = new SharedArrayBuffer(POLL_EVENT_BUFSIZE * nSubscriptions);
 
-    var minWaitEnd = BigInt((1n << 63n) - 1n);
+    var minRemaining = BigInt((1n << 63n) - 1n);
 
     const fdSubs = new Array<FdEventSub>();
 
@@ -1865,16 +1865,20 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
             `clockId = ${clockId}, timeout = ${timeout}, precision = ${precision}, absolute = ${absolute}`,
           );
 
-          const n = utils.now(clockId, CPUTIME_START);
-          const end = absolute ? timeout : n + timeout;
+          // The kernel gets the time left, so the timeout is always relative
+          const remaining = utils.remainingTime(
+            timeout,
+            absolute,
+            utils.now(clockId, CPUTIME_START),
+          );
 
-          if (minWaitEnd > end) {
-            minWaitEnd = end;
+          if (minRemaining > remaining) {
+            minRemaining = remaining;
             lastClock = {
               clockId,
-              timeout,
+              timeout: remaining,
               precision,
-              flags: subClockFlags,
+              flags: 0,
             } as ClockSub;
             lastClockUserdata = userdata;
           }
@@ -1921,7 +1925,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           sharedBuffer,
           subs: fdSubs,
           eventBuf,
-          timeout: minWaitEnd,
+          timeout: minRemaining,
         } as PollOneoffArgs,
       ]);
       Atomics.wait(lock, 0, -1);
