@@ -16,6 +16,9 @@ export const enum fifoMode {
   KERN_R = 1,
   // the fifo will be removed once all readers and writers close their descriptors and there is no data left to read
   CLOSERM = 2,
+  // the fifo has a limited capacity, so writes can block, and writing to it fails
+  // with EPIPE after all readers close it. Otherwise, writes always succeed.
+  PIPE = 3,
 };
 
 // A positive value of n tells that n processes currently use the fifo
@@ -71,7 +74,15 @@ export class FifoDescriptor
   }
 
   override async write(buffer: ArrayBuffer): Promise<{ err: number; written: bigint }> {
-    await this.ino.write(buffer);
+    if (
+      (this.fdstat.fs_flags & constants.WASI_FDFLAG_NONBLOCK) !== 0 &&
+      this.ino.reader !== fifoPeerState.CLOSED &&
+      !this.ino.hasSpace(buffer.byteLength)
+    )
+      return { err: constants.WASI_EAGAIN, written: 0n };
+
+    if (!(await this.ino.write(buffer)))
+      return { err: constants.WASI_EPIPE, written: 0n };
 
     return {
       err: constants.WASI_ESUCCESS,
@@ -84,7 +95,11 @@ export class FifoDescriptor
     eventType: EventType,
     _workerId: number
   ): Promise<PollEvent> {
-    const nbytes = BigInt(await this.ino.addPollSub());
+    let nbytes = 0n;
+    if (eventType === constants.WASI_EVENTTYPE_FD_WRITE)
+      await this.ino.waitForSpace();
+    else
+      nbytes = BigInt(await this.ino.addPollSub());
 
     return {
       userdata,
@@ -107,6 +122,8 @@ export class FifoDescriptor
     }
     if ((this.fdstat.fs_rights_base & constants.WASI_RIGHT_FD_READ) !== 0n) {
       this.ino.reader--;
+      if (this.ino.reader === fifoPeerState.CLOSED)
+        this.ino.sendHangup();
     }
 
     if (this.ino.isCloserm()

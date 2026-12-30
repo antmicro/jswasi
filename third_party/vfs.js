@@ -2560,6 +2560,9 @@ class CharacterDev extends INode {
  * Class representing a named pipe.
  * @extends INode
  */
+// Capacity of a fifo in the pipe mode, in bytes
+const PIPE_CAPACITY = 1 << 16;
+
 class Fifo extends INode {
   /**
    * Creates a named pipe.
@@ -2575,10 +2578,14 @@ class Fifo extends INode {
     this.KERN_W = 0;
     this.KERN_R = 1;
     this.CLOSERM = 2;
+    this.PIPE = 3;
     this.teardown = props.teardown;
     this.reader = -1;
     this.writer = -1;
     this.messages = [];
+    this.buffered = 0; // bytes in messages
+    this.writeQueue = []; // writes that wait for free space
+    this.spaceQueue = []; // polls that wait for free space
     this.readQueue = [];
     this.pollQueue = [];
     this.mode = 0;
@@ -2601,6 +2608,51 @@ class Fifo extends INode {
     return (this.mode & 1 << this.CLOSERM) !== 0;
   }
 
+  isPipe() {
+    return (this.mode & 1 << this.PIPE) !== 0;
+  }
+
+  // The message has to fit as a whole unless the pipe is empty
+  hasSpace(size) {
+    return !this.isPipe() || this.buffered === 0 || this.buffered + size <= PIPE_CAPACITY;
+  }
+
+  // Resolves when a write would not block
+  waitForSpace() {
+    if (this.reader === 0 || this.writeQueue.length === 0 && this.hasSpace(1))
+      return Promise.resolve();
+
+    return new Promise(resolve => {
+      this.spaceQueue.push(resolve);
+    });
+  }
+
+  admitWrites() {
+    while (this.writeQueue.length !== 0 && this.hasSpace(this.writeQueue[0].buf.byteLength)) {
+      const { buf, resolve } = this.writeQueue.shift();
+      this.push(buf);
+      resolve(true);
+    }
+
+    if (this.writeQueue.length === 0 && this.hasSpace(1))
+      this.notifySpace();
+  }
+
+  notifySpace() {
+    for (let poll = this.spaceQueue.shift(); poll !== undefined; poll = this.spaceQueue.shift()) poll();
+  }
+
+  // The last reader is gone, nobody is going to read the data
+  sendHangup() {
+    if (!this.isPipe()) return;
+
+    this.messages = [];
+    this.buffered = 0;
+    this.currentOffset = 0;
+    for (let write = this.writeQueue.shift(); write !== undefined; write = this.writeQueue.shift()) write.resolve(false);
+    this.notifySpace();
+  }
+
   notify(size) {
     for (let poll = this.pollQueue.shift(); poll !== undefined; poll = this.pollQueue.shift()) poll(size);
   }
@@ -2610,9 +2662,27 @@ class Fifo extends INode {
     this.notify(0);
   }
 
+  // Returns false if all readers of a pipe have already closed it. If there is
+  // not enough space in a pipe, returns a promise that waits for it.
   write(buf) {
-    if (buf.byteLength === 0) return;
+    if (buf.byteLength === 0) return true;
+
+    if (this.isPipe()) {
+      if (this.reader === 0) return false;
+
+      if (this.writeQueue.length !== 0 || !this.hasSpace(buf.byteLength))
+        return new Promise(resolve => {
+          this.writeQueue.push({ buf, resolve });
+        });
+    }
+
+    this.push(buf);
+    return true;
+  }
+
+  push(buf) {
     this.messages.push(buf);
+    this.buffered += buf.byteLength;
 
     // A pending read may be shorter than the message, keep the rest for later
     while (this.readQueue.length !== 0 && this.messages.length !== 0) {
@@ -2647,6 +2717,9 @@ class Fifo extends INode {
     } else {
       this.currentOffset = end;
     }
+
+    this.buffered -= chunk.byteLength;
+    this.admitWrites();
 
     return chunk;
   }

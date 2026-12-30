@@ -9,6 +9,7 @@ export class Fifo extends INode {
   public writer: number;
   public isCloserm(): boolean { return false };
   public sendEof() { };
+  public sendHangup() { };
 }
 
 export function mkDev(major: number, minor: number) {
