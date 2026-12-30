@@ -2606,46 +2606,57 @@ class Fifo extends INode {
   }
 
   sendEof() {
-    for (let read = this.readQueue.shift(); read !== undefined; read = this.readQueue.shift()) read(new ArrayBuffer());
+    for (let read = this.readQueue.shift(); read !== undefined; read = this.readQueue.shift()) read.resolve(new ArrayBuffer());
     this.notify(0);
   }
 
   write(buf) {
-    const req = this.readQueue.shift();
-    if (req !== undefined) {
-      req(buf);
-      return;
-    }
+    if (buf.byteLength === 0) return;
     this.messages.push(buf);
-    this.notify(buf.byteLength);
+
+    // A pending read may be shorter than the message, keep the rest for later
+    while (this.readQueue.length !== 0 && this.messages.length !== 0) {
+      const { bytes, resolve } = this.readQueue.shift();
+      resolve(this.read(bytes));
+    }
+
+    if (this.messages.length !== 0)
+      this.notify(this.messages[0].byteLength - this.currentOffset);
   }
 
   read(bytes) {
+    if (bytes === 0) return new ArrayBuffer(0);
+
     const buf = this.messages[0];
 
     if (buf === undefined) {
       if (this.writer === 0) // writer has already closed the fifo
-        return new Uint8Array(new ArrayBuffer());
+        return new ArrayBuffer(0);
 
       return new Promise(resolve => {
-        this.readQueue.push(resolve);
+        this.readQueue.push({ bytes, resolve });
       });
     }
 
-    if (buf.byteLength - this.currentOffset <= bytes) {
+    const end = Math.min(this.currentOffset + bytes, buf.byteLength);
+    const chunk = buf.slice(this.currentOffset, end);
+
+    if (end === buf.byteLength) {
       this.messages.shift();
-      const view = new Uint8Array(buf, this.currentOffset);
       this.currentOffset = 0;
-      return view;
+    } else {
+      this.currentOffset = end;
     }
 
-    const view = new Uint8Array(buf, this.currentOffset, bytes);
-    this.currentOffset += bytes;
-    return view;
+    return chunk;
   }
 
   addPollSub() {
-    if (this.messages.length !== 0) return Promise.resolve(this.messages[0].byteLength);
+    if (this.messages.length !== 0)
+      return Promise.resolve(this.messages[0].byteLength - this.currentOffset);
+
+    if (this.writer === 0) // report end of file, nothing else is going to happen
+      return Promise.resolve(0);
 
     return new Promise(resolve => {
       this.pollQueue.push(resolve);
