@@ -40,6 +40,18 @@ as well as some additional programs like:
 As for the embed mode, the `dist/jswasi.js` module exposes a `Jswasi` object that holds functions that allow to control the kernel:
 
 - `init`: This function starts the runtime and spawns the init system. It optionally accepts a `config` parameter which can be used to provide kernel configuration.
+  It also accepts two optional flags, `useServiceWorker` (`true` by default) and `pipeStdio` (`false` by default).
+  If `pipeStdio` is set, the function returns an object with `stdin`, `stdout` and `stderr` descriptors connected to the init system.
+  This allows to run a single program as the init system and to interact with it from JavaScript, without a terminal device:
+
+  ```js
+  const init = await jswasi.init(config, true, true);
+  // undefined if init was not started, e.g. when the page is about to be reloaded
+  if (init) {
+    await init.stdin.write(new TextEncoder().encode("print(6 * 7)\n").buffer);
+    const { buffer } = await init.stdout.read(4096); // an empty buffer means end of file
+  }
+  ```
 - `tearDown`: This function accepts one parameter - a print feedback callback. This function can be used to clean all persistent elements of the application without interracting with the kernel in case the kernel enters an unrecoverable state.
 - `attachDevice`: Allows to pass an object representing a device to the kernel. This function should be called before calling `init`. Using it to provide devices to a working runtime isn't properly tested and will most likely cause problems.
 

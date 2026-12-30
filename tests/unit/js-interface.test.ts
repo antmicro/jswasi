@@ -1,7 +1,9 @@
 import { describe, test, expect, beforeEach, jest } from "@jest/globals";
-import { JsInterface, success } from "../../src/js-interface";
+import { JsInterface, createStdioFifos, success } from "../../src/js-interface";
 import { TopLevelFs } from "../../src/filesystem/top-level-fs";
 import { VirtualFilesystem } from "../../src/filesystem/virtual-filesystem/virtual-filesystem";
+import { createDeviceFilesystem } from "../../src/filesystem/virtual-filesystem/devices/device-filesystem";
+import { DriverManager } from "../../src/filesystem/virtual-filesystem/devices/driver-manager";
 import * as constants from "../../src/constants";
 
 describe("JsInterface", () => {
@@ -339,6 +341,71 @@ describe("JsInterface", () => {
         ok: false,
         error: { code: constants.WASI_ELOOP },
       });
+    });
+  });
+});
+
+describe("createStdioFifos", () => {
+  const PREFIX = "/dev/init";
+  const encode = (text: string) => new TextEncoder().encode(text).buffer as ArrayBuffer;
+  const decode = (buffer: ArrayBuffer) => new TextDecoder().decode(buffer);
+
+  let tfs: TopLevelFs;
+
+  beforeEach(async () => {
+    tfs = new TopLevelFs();
+    const vfs = new VirtualFilesystem();
+    await vfs.initialize({});
+    await tfs.addMountFs("/", vfs);
+    await tfs.createDir("/dev");
+    await tfs.addMountFs("/dev", await createDeviceFilesystem(new DriverManager(), undefined));
+  });
+
+  async function create() {
+    const result = await createStdioFifos(tfs, PREFIX);
+    if (!result.ok) throw new Error("Could not create fifos");
+    return result.value;
+  }
+
+  test("should connect both ends of each fifo", async () => {
+    const { process, kernel } = await create();
+
+    await kernel.stdin.write(encode("in"));
+    await process[1].write(encode("out"));
+    await process[2].write(encode("err"));
+
+    expect(decode((await process[0].read(16)).buffer)).toBe("in");
+    expect(decode((await kernel.stdout.read(16)).buffer)).toBe("out");
+    expect(decode((await kernel.stderr.read(16)).buffer)).toBe("err");
+  });
+
+  test("should report end of file when the other end is closed", async () => {
+    const { process, kernel } = await create();
+
+    await kernel.stdin.close();
+    expect((await process[0].read(16)).buffer.byteLength).toBe(0);
+
+    await process[1].write(encode("last"));
+    await process[1].close();
+    expect(decode((await kernel.stdout.read(16)).buffer)).toBe("last");
+    expect((await kernel.stdout.read(16)).buffer.byteLength).toBe(0);
+  });
+
+  test("should not let the userspace open the kernel ends", async () => {
+    await create();
+    const open = (name: string, rights: bigint) =>
+      tfs.open(`${PREFIX}_${name}`, 0, 0, 0, rights, rights, 1);
+
+    expect((await open("stdin", constants.WASI_EXT_RIGHTS_STDOUT)).err).toBe(constants.WASI_EACCES);
+    expect((await open("stdout", constants.WASI_EXT_RIGHTS_STDIN)).err).toBe(constants.WASI_EACCES);
+    expect((await open("stderr", constants.WASI_EXT_RIGHTS_STDIN)).err).toBe(constants.WASI_EACCES);
+  });
+
+  test("should fail if the fifos already exist", async () => {
+    await create();
+    expect(await createStdioFifos(tfs, PREFIX)).toMatchObject({
+      ok: false,
+      error: { code: constants.WASI_EEXIST },
     });
   });
 });

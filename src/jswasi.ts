@@ -12,7 +12,7 @@ import { formatKernelLog } from "./utils.js";
 // @ts-ignore
 import untar from "./third_party/js-untar.js";
 import { HtermDeviceDriver } from "./filesystem/virtual-filesystem/terminals/hterm-terminal.js";
-import { JsInterface } from "./js-interface.js";
+import { JsInterface, ProcessStream, StdioFifos, createStdioFifos } from "./js-interface.js";
 
 declare global {
   interface Window {
@@ -85,7 +85,20 @@ export class Jswasi {
     println("Purge complete");
   }
 
-  public async init(config?: KernelConfig, useServiceWorker: boolean = true): Promise<void> {
+  // If `pipeStdio` is set, stdin, stdout and stderr of the init process are
+  // connected to fifos and their other ends are returned. Nothing is returned
+  // if init was not started, e.g. when the page is about to be reloaded.
+  public async init(config?: KernelConfig, useServiceWorker?: boolean, pipeStdio?: false): Promise<void>;
+  public async init(
+    config: KernelConfig | undefined,
+    useServiceWorker: boolean | undefined,
+    pipeStdio: true
+  ): Promise<ProcessStream | undefined>;
+  public async init(
+    config?: KernelConfig,
+    useServiceWorker: boolean = true,
+    pipeStdio: boolean = false
+  ): Promise<ProcessStream | undefined | void> {
     await this.devFsPromise;
 
     if (!navigator.storage.getDirectory) {
@@ -213,14 +226,29 @@ export class Jswasi {
     const tty = __res.err === constants.WASI_ESUCCESS ?
       { maj: major.MAJ_HTERM, min: 0 } : null;
 
+    const fds: Record<number, DescriptorEntry> = {
+      3: new DescriptorEntry(res.desc),
+    };
+
+    let stdio: StdioFifos | undefined;
+    if (pipeStdio) {
+      const result = await createStdioFifos(this.topLevelFs, "/dev/init");
+      if (!result.ok) {
+        this.__printk("Could not create stdio of the init system");
+        return;
+      }
+      stdio = result.value;
+      stdio.process.forEach((desc, fd) => {
+        fds[fd] = new DescriptorEntry(desc);
+      });
+    }
+
     this.__printk('Starting init');
     await this.processManager.spawnProcess(
       null, // parent_id
       null, // parent_lock
       config.init,
-      new FdTable({
-        3: new DescriptorEntry(res.desc),
-      }),
+      new FdTable(fds),
       config.initArgs,
       DEFAULT_ENV,
       false,
@@ -228,6 +256,9 @@ export class Jswasi {
       tty,
       true
     );
+
+    if (stdio)
+      return { ...stdio.kernel, pid: 0 }; // init is always process 0
   }
 
   // setup filesystem

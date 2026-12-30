@@ -4,6 +4,7 @@ import { TopLevelFs } from "./filesystem/top-level-fs";
 // @ts-ignore
 import * as vfs from "./third_party/vfs.js";
 import { major } from "./filesystem/virtual-filesystem/devices/driver-manager.js";
+import { fifoMode } from "./filesystem/virtual-filesystem/devices/fifo.js";
 import { dirname } from "./utils.js";
 
 // Result types
@@ -19,6 +20,13 @@ export type ProcessStream = {
   stdout: Descriptor,
   stderr: Descriptor,
   pid: number;
+};
+
+export type StdioFifos = {
+  // descriptors to be placed in the process descriptor table, indexed by fd
+  process: Descriptor[],
+  // the other ends of the fifos, to be used by the kernelspace
+  kernel: Omit<ProcessStream, "pid">,
 };
 
 type Operation = {
@@ -37,6 +45,55 @@ type SpawnArgs = {
 
 const WRITE_FIFO_PATH = "/dev/initr.kfifo";
 const READ_FIFO_PATH = "/dev/initw.kfifo";
+
+// Creates three fifos, `<prefix>_stdin`, `<prefix>_stdout` and `<prefix>_stderr`,
+// and opens both ends of each of them.
+export async function createStdioFifos(tfs: TopLevelFs, prefix: string): Promise<Result<StdioFifos>> {
+  const openFifo = async (
+    name: string,
+    processRights: bigint,
+    kernelRights: bigint,
+    kernelMode: fifoMode,
+  ): Promise<Result<{ process: Descriptor, kernel: Descriptor }>> => {
+    const path = `${prefix}_${name}`;
+    const err = await tfs.mknodat(undefined, path, -1, -1);
+    if (err !== constants.WASI_ESUCCESS)
+      return failure({ code: err, msg: `Could not create ${path}` });
+
+    const process = await tfs.open(path, 0, 0, 0, processRights, processRights);
+    if (process.err !== constants.WASI_ESUCCESS)
+      return failure({ code: process.err, msg: `Could not open ${path}` });
+
+    const kernel = await tfs.open(path, 0, 0, 0, kernelRights, kernelRights);
+    if (kernel.err !== constants.WASI_ESUCCESS) {
+      await process.desc.close();
+      return failure({ code: kernel.err, msg: `Could not open ${path}` });
+    }
+
+    // Do not let the userspace open the kernel end, remove the fifo once unused
+    await kernel.desc.ioctl(kernelMode, Uint8Array.of(1));
+    await kernel.desc.ioctl(fifoMode.CLOSERM, Uint8Array.of(1));
+    return success({ process: process.desc, kernel: kernel.desc });
+  };
+
+  const { WASI_EXT_RIGHTS_STDIN: R, WASI_EXT_RIGHTS_STDOUT: W } = constants;
+
+  const stdin = await openFifo("stdin", R, W, fifoMode.KERN_W);
+  if (!stdin.ok) return stdin as Failure;
+  const stdout = await openFifo("stdout", W, R, fifoMode.KERN_R);
+  if (!stdout.ok) return stdout as Failure;
+  const stderr = await openFifo("stderr", W, R, fifoMode.KERN_R);
+  if (!stderr.ok) return stderr as Failure;
+
+  return success({
+    process: [stdin.value.process, stdout.value.process, stderr.value.process],
+    kernel: {
+      stdin: stdin.value.kernel,
+      stdout: stdout.value.kernel,
+      stderr: stderr.value.kernel,
+    },
+  });
+}
 
 export class JsInterface {
   private fifow: Descriptor;
