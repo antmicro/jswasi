@@ -618,6 +618,15 @@ export default class ProcessManager {
     });
   }
 
+  // Check if the process is `rootId` or one of its descendants
+  private isInSubtree(id: number | null, rootId: number): boolean {
+    while (id !== null && this.processInfos[id] !== undefined) {
+      if (id === rootId) return true;
+      id = this.processInfos[id].parentId;
+    }
+    return false;
+  }
+
   async terminateProcess(id: number, exitNo: number = 0, signal: number = 0) {
     const process = this.processInfos[id];
 
@@ -645,17 +654,23 @@ export default class ProcessManager {
           signal,
         });
 
-      // Pass foreground process id to the terminal driver
-      if (process.isForeground && process.tty !== null) {
-        const __driver = this.driverManager.getDriver(process.tty.maj);
-        (__driver as TerminalDriver).terminals[process.tty.min].foregroundPid =
-          process.parentId;
-      }
     }
+
+    const terminal = this.getTerminal(process.tty);
+
+    // Give the terminal back to the parent, but only if it belongs to the
+    // terminated process. It might be a background process that terminates
+    // while another one is in the foreground.
+    if (
+      process.parentId !== null &&
+      this.processInfos[process.parentId] !== undefined &&
+      terminal !== undefined &&
+      this.isInSubtree(terminal.foregroundPid, id)
+    )
+      terminal.foregroundPid = process.parentId;
 
     // The process that chose the foreground group is gone, go back to tracking
     // the foreground process
-    const terminal = this.getTerminal(process.tty);
     if (terminal?.foregroundGroup?.owner === id)
       terminal.foregroundGroup = null;
 

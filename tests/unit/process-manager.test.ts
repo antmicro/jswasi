@@ -229,6 +229,18 @@ describe("Test process groups", () => {
     expect(second).toBeDefined();
   });
 
+  test("Background process should not take the terminal when it terminates", async () => {
+    const background = await spawn(manager, shell);
+    const lock = new Int32Array(new SharedArrayBuffer(4));
+    const foreground = await spawn(manager, shell, lock);
+    await manager.terminateProcess(background);
+    expect(terminal.foregroundPid).toBe(foreground);
+
+    press("\x03");
+    expect(alive()).toEqual([INIT, shell]);
+    expect(terminal.foregroundPid).toBe(shell);
+  });
+
   test("Interrupt should reach the whole foreground group and nothing else", async () => {
     const background = await spawn(manager, shell);
     manager.setProcessGroup(shell, background, 0);
