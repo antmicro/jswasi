@@ -237,11 +237,8 @@ export class HtermDeviceDriver implements TerminalDriver {
     // TODO: maybe save all output and rewrite it on adjusted size?
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     io.onTerminalResize = (_columns: number, _rows: number) => {
-      if (__hterm.foregroundPid != null)
-        this.processManager.publishEvent(
-          constants.WASI_EXT_EVENT_WINCH,
-          __hterm.foregroundPid
-        );
+      for (const pid of this.processManager.foregroundProcesses(__hterm))
+        this.processManager.publishEvent(constants.WASI_EXT_EVENT_WINCH, pid);
     };
     return __hterm;
   }
@@ -300,7 +297,8 @@ export class HtermDeviceDriver implements TerminalDriver {
         fs_rights_base,
         fs_rights_inheriting,
         ino,
-        this.terminals[min]
+        this.terminals[min],
+        this.processManager
       ),
     };
   }
@@ -326,7 +324,8 @@ class VirtualHtermDescriptor extends AbstractVirtualDeviceDescriptor {
     fs_rights_base: Rights,
     fs_rights_inheriting: Rights,
     ino: vfs.CharacterDev,
-    private hterm: Hterm
+    private hterm: Hterm,
+    private processManager: ProcessManager
   ) {
     super(fs_flags, fs_rights_base, fs_rights_inheriting, ino);
   }
@@ -374,7 +373,11 @@ class VirtualHtermDescriptor extends AbstractVirtualDeviceDescriptor {
     }
   }
 
-  override async ioctl(request: number, buf: Uint8Array): Promise<number> {
+  override async ioctl(
+    request: number,
+    buf: Uint8Array,
+    workerId?: number
+  ): Promise<number> {
     let err = constants.WASI_ENOBUFS;
 
     switch (request) {
@@ -417,6 +420,36 @@ class VirtualHtermDescriptor extends AbstractVirtualDeviceDescriptor {
         this.hterm.terminal.setInsertMode(
           (this.hterm.termios.lFlag & termios.ICANON) !== 0
         );
+
+        err = constants.WASI_ESUCCESS;
+        break;
+      }
+      case ioctlRequests.TIOCGPGRP: {
+        if (buf.byteLength < 4) break;
+
+        const pgid =
+          this.hterm.foregroundGroup?.pgid ??
+          this.processManager.processInfos[this.hterm.foregroundPid]?.pgid;
+        if (pgid === undefined) {
+          err = constants.WASI_ENOTTY;
+          break;
+        }
+
+        new DataView(buf.buffer, buf.byteOffset, 4).setInt32(0, pgid, true);
+
+        err = constants.WASI_ESUCCESS;
+        break;
+      }
+      case ioctlRequests.TIOCSPGRP: {
+        if (buf.byteLength < 4) break;
+
+        if (workerId === undefined) {
+          err = constants.WASI_EINVAL;
+          break;
+        }
+
+        const pgid = new DataView(buf.buffer, buf.byteOffset, 4).getInt32(0, true);
+        this.hterm.foregroundGroup = { pgid, owner: workerId };
 
         err = constants.WASI_ESUCCESS;
         break;

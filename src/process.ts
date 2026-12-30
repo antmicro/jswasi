@@ -39,6 +39,8 @@ import {
   MountArgs,
   KillArgs,
   WaitpidArgs,
+  SetpgidArgs,
+  GetpgidArgs,
   IoctlArgs,
   FdRenumberArgs,
   EventType,
@@ -1210,6 +1212,50 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         return {
           exitStatus: Atomics.load(lck, 0),
           outputSize: 0,
+        };
+      }
+      case "setpgid": {
+        const { pid, pgid }: { pid: number; pgid: number } = JSON.parse(json);
+
+        const sharedBuffer = new SharedArrayBuffer(4);
+        const lck = new Int32Array(sharedBuffer, 0, 1);
+        lck[0] = -1;
+
+        workerConsoleLog(`setpgid(${pid}, ${pgid})`);
+
+        sendToKernel(["setpgid", { sharedBuffer, pid, pgid } as SetpgidArgs]);
+        Atomics.wait(lck, 0, -1);
+
+        return {
+          exitStatus: Atomics.load(lck, 0),
+          outputSize: 0,
+        };
+      }
+      case "getpgid": {
+        // wasi_ext_lib::getpgid needs: int pgid
+        if (outputBuffer.byteLength < 4) {
+          return {
+            exitStatus: constants.WASI_ENOBUFS,
+            outputSize: 0,
+          };
+        }
+
+        const { pid }: { pid: number } = JSON.parse(json);
+
+        const sharedBuffer = new SharedArrayBuffer(8);
+        const lck = new Int32Array(sharedBuffer, 0, 1);
+        lck[0] = -1;
+
+        workerConsoleLog(`getpgid(${pid})`);
+
+        sendToKernel(["getpgid", { sharedBuffer, pid } as GetpgidArgs]);
+        Atomics.wait(lck, 0, -1);
+
+        outputBuffer.set(new Uint8Array(sharedBuffer, 4, 4), 0);
+
+        return {
+          exitStatus: Atomics.load(lck, 0),
+          outputSize: 4,
         };
       }
       case "waitpid": {

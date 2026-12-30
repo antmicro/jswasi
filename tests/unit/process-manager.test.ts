@@ -1,6 +1,8 @@
 import { describe, test, expect, beforeEach, afterEach } from "@jest/globals";
 import ProcessManager, { FdTable } from "../../src/process-manager";
 import { DriverManager } from "../../src/filesystem/virtual-filesystem/devices/driver-manager";
+import { AbstractTermiosTerminal, Winsize } from "../../src/filesystem/virtual-filesystem/terminals/terminal";
+import * as termios from "../../src/filesystem/virtual-filesystem/terminals/termios";
 import { TopLevelFs } from "../../src/filesystem/top-level-fs";
 import { VirtualFilesystem } from "../../src/filesystem/virtual-filesystem/virtual-filesystem";
 import * as constants from "../../src/constants";
@@ -66,7 +68,7 @@ describe("Test waiting for child processes", () => {
     const pid = await spawn(manager, INIT);
     await manager.terminateProcess(pid, 3);
 
-    const child = { pid, exitCode: 3, signal: 0 };
+    const child = { pid, pgid: INIT, exitCode: 3, signal: 0 };
     expect(await manager.waitForChild(INIT, ANY, 0)).toEqual({ err: WASI_ESUCCESS, child });
     expect(await manager.waitForChild(INIT, ANY, 0)).toEqual({ err: WASI_ECHILD });
   });
@@ -75,7 +77,7 @@ describe("Test waiting for child processes", () => {
     const pid = await spawn(manager, INIT);
     const result = manager.waitForChild(INIT, ANY, 0);
     await manager.terminateProcess(pid, 1);
-    expect((await result).child).toEqual({ pid, exitCode: 1, signal: 0 });
+    expect((await result).child).toMatchObject({ pid, exitCode: 1, signal: 0 });
   });
 
   test("WNOHANG should not block and not report running children", async () => {
@@ -131,7 +133,7 @@ describe("Test waiting for child processes", () => {
   test("Signal that killed a process should be reported", async () => {
     const pid = await spawn(manager, INIT);
     manager.publishEvent(constants.WASI_EXT_EVENT_SIGINT, pid);
-    expect((await manager.waitForChild(INIT, pid, 0)).child).toEqual({
+    expect((await manager.waitForChild(INIT, pid, 0)).child).toMatchObject({
       pid,
       exitCode: 130,
       signal: 2,
@@ -153,5 +155,124 @@ describe("Test waiting for child processes", () => {
     await spawn(manager, parent);
     await manager.terminateProcess(parent);
     expect(Object.keys(manager.processInfos)).toEqual([String(INIT)]);
+  });
+});
+
+describe("Test process groups", () => {
+  class DummyTerminal extends AbstractTermiosTerminal {
+    constructor() {
+      super({
+        iFlag: 0,
+        oFlag: 0,
+        cFlag: termios.CREAD,
+        lFlag: termios.ISIG | termios.ICANON,
+        cc: termios.defaultControlChars(),
+      });
+    }
+    protected printTerminal() {}
+    protected moveCursorRight() {}
+    protected moveCursorLeft() {}
+    protected removeFromCursorToLeft() {}
+    getScreenSize(): Winsize {
+      return { cellsWidth: 80, cellsHeight: 24, pxWidth: 0, pxHeight: 0 };
+    }
+  }
+
+  const TTY = { maj: 1, min: 0 };
+  let manager: ProcessManager;
+  let terminal: DummyTerminal;
+  let shell: number;
+
+  const alive = () => Object.keys(manager.processInfos).map(Number);
+  const press = (key: string) => terminal.processTerminalInput(manager, key);
+
+  beforeEach(async () => {
+    manager = await createManager();
+    terminal = new DummyTerminal();
+    manager.driverManager.getDriver = () => ({ terminals: { 0: terminal } }) as any;
+    await manager.spawnProcess(
+      null, null, "/program", new FdTable({}), ["program"], {}, false, "/", TTY, true
+    );
+    shell = await spawn(manager, INIT);
+  });
+
+  test("Process group should be inherited", async () => {
+    expect(manager.setProcessGroup(shell, 0, 0)).toBe(WASI_ESUCCESS);
+    const child = await spawn(manager, shell);
+    expect(manager.processInfos[child].pgid).toBe(shell);
+    expect(manager.processInfos[INIT].pgid).toBe(INIT);
+  });
+
+  test("Only the group of the caller and its children can be changed", async () => {
+    const child = await spawn(manager, shell);
+    expect(manager.setProcessGroup(shell, child, 0)).toBe(WASI_ESUCCESS);
+    expect(manager.setProcessGroup(INIT, child, 0)).toBe(constants.WASI_ESRCH);
+    expect(manager.setProcessGroup(shell, 1234, 0)).toBe(constants.WASI_ESRCH);
+  });
+
+  test("Waiting for a process group should skip other children", async () => {
+    const first = await spawn(manager, shell);
+    const second = await spawn(manager, shell);
+    manager.setProcessGroup(shell, second, 0);
+    await manager.terminateProcess(first);
+    await manager.terminateProcess(second);
+    expect((await manager.waitForChild(shell, -second, 0)).child?.pid).toBe(second);
+    expect((await manager.waitForChild(shell, 0, 0)).child?.pid).toBe(first);
+  });
+
+  test("Interrupt should reach a single process if no group was set", async () => {
+    const first = await spawn(manager, shell);
+    const second = await spawn(manager, shell);
+    press("\x03");
+    expect(alive()).toEqual([INIT, shell, first]);
+    expect(terminal.foregroundPid).toBe(shell);
+    expect(second).toBeDefined();
+  });
+
+  test("Interrupt should reach the whole foreground group and nothing else", async () => {
+    const background = await spawn(manager, shell);
+    manager.setProcessGroup(shell, background, 0);
+    const first = await spawn(manager, shell);
+    manager.setProcessGroup(shell, first, 0);
+    const second = await spawn(manager, shell);
+    manager.setProcessGroup(shell, second, first);
+
+    terminal.foregroundGroup = { pgid: first, owner: shell };
+    press("\x03");
+    expect(alive()).toEqual([INIT, shell, background]);
+
+    // the group is empty now, nothing should happen
+    press("\x03");
+    expect(alive()).toEqual([INIT, shell, background]);
+  });
+
+  test("Interrupt should work if a parent and its child are in the group", async () => {
+    const parent = await spawn(manager, shell);
+    manager.setProcessGroup(shell, parent, 0);
+    await spawn(manager, parent);
+    terminal.foregroundGroup = { pgid: parent, owner: shell };
+    press("\x03");
+    expect(alive()).toEqual([INIT, shell]);
+  });
+
+  test("End of file should reach all readers in the foreground group", async () => {
+    const reader = await spawn(manager, shell);
+    manager.setProcessGroup(shell, reader, 0);
+    const last = await spawn(manager, shell);
+    manager.setProcessGroup(shell, last, reader);
+    terminal.foregroundGroup = { pgid: reader, owner: shell };
+
+    const read = new Promise<{ buffer: ArrayBuffer }>((resolve) =>
+      terminal.bufRequestQueue.push({ len: 16, pid: reader, resolve })
+    );
+    press("\x04");
+    expect((await read).buffer.byteLength).toBe(0);
+  });
+
+  test("Foreground group should be reset when its owner terminates", async () => {
+    terminal.foregroundGroup = { pgid: shell, owner: shell };
+    await manager.terminateProcess(shell);
+    expect(terminal.foregroundGroup).toBeNull();
+    expect(manager.foregroundProcesses(terminal)).toEqual([INIT]);
   });
 });

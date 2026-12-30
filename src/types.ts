@@ -204,6 +204,17 @@ export type CleanInodesArgs = {
   sharedBuffer: SharedArrayBuffer;
 };
 
+export type SetpgidArgs = {
+  sharedBuffer: SharedArrayBuffer;
+  pid: number;
+  pgid: number;
+};
+
+export type GetpgidArgs = {
+  sharedBuffer: SharedArrayBuffer;
+  pid: number;
+};
+
 export type WaitpidArgs = {
   sharedBuffer: SharedArrayBuffer;
   pid: number;

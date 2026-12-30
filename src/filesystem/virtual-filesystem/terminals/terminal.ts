@@ -137,6 +137,9 @@ export type BufferRequest = {
 // one minor number
 export interface Terminal {
   foregroundPid: number | null;
+  // Process group set with TIOCSPGRP and the process that set it. As long as
+  // it is null, only the process with foregroundPid is in the foreground.
+  foregroundGroup: { pgid: number; owner: number } | null;
   bufRequestQueue: BufferRequest[];
   subs: PollSub[];
 
@@ -283,6 +286,7 @@ export class TerminalBuffer {
 
 export abstract class AbstractTermiosTerminal implements Terminal {
   public foregroundPid: number | null;
+  public foregroundGroup: { pgid: number; owner: number } | null = null;
   public bufRequestQueue: BufferRequest[];
   public subs: PollSub[];
 
@@ -375,7 +379,7 @@ export abstract class AbstractTermiosTerminal implements Terminal {
     this.driverBufferCursor = 0;
   }
 
-  protected resolveUserReadRequests(): void {
+  protected resolveUserReadRequests(processManager: ProcessManager): void {
     if (this.userBuffer.length() !== 0) {
       // In case EOF arrives when line is not empty flush requests
       // until there are data in user buffer
@@ -393,11 +397,12 @@ export abstract class AbstractTermiosTerminal implements Terminal {
       }
     } else {
       // Resolve all foreground process requests with empty buffers
-      let foreground_reqs = this.bufRequestQueue.filter(
-        (req) => req.pid === this.foregroundPid
+      const foreground = processManager.foregroundProcesses(this);
+      let foreground_reqs = this.bufRequestQueue.filter((req) =>
+        foreground.includes(req.pid)
       );
       this.bufRequestQueue = this.bufRequestQueue.filter(
-        (req) => req.pid !== this.foregroundPid
+        (req) => !foreground.includes(req.pid)
       );
       foreground_reqs.forEach((req) =>
         req.resolve({
@@ -442,10 +447,10 @@ export abstract class AbstractTermiosTerminal implements Terminal {
       case termios.VQUIT: {
         if ((lFlag & termios.ISIG) !== 0) {
           if (index === termios.VINTR) {
-            if (this.foregroundPid != null) {
+            for (const pid of processManager.foregroundProcesses(this)) {
               processManager.publishEvent(
                 constants.WASI_EXT_EVENT_SIGINT,
-                this.foregroundPid
+                pid
               );
             }
           }
@@ -459,7 +464,7 @@ export abstract class AbstractTermiosTerminal implements Terminal {
       case termios.VEOF: {
         if ((lFlag & termios.ICANON) !== 0) {
           this.flushDriverInputBuffer();
-          this.resolveUserReadRequests();
+          this.resolveUserReadRequests(processManager);
         } else {
           this.pushDriverInputBuffer(char);
         }
@@ -618,7 +623,7 @@ export abstract class AbstractTermiosTerminal implements Terminal {
     }
 
     if (this.userBuffer.length() !== 0) {
-      this.resolveUserReadRequests();
+      this.resolveUserReadRequests(processManager);
     }
 
     if (this.userBuffer.length() !== 0) {

@@ -31,6 +31,8 @@ import {
   CleanInodesArgs,
   KillArgs,
   WaitpidArgs,
+  SetpgidArgs,
+  GetpgidArgs,
   IoctlArgs,
   ClockSub,
   PollEvent,
@@ -1163,6 +1165,12 @@ export default async function syscallCallback(
       const { sharedBuffer, processId, signalNumber } = data as KillArgs;
       const lck = new Int32Array(sharedBuffer, 0, 1);
 
+      // Negative ID denotes a process group
+      const targets =
+        processId < -1
+          ? processManager.processesInGroup(-processId)
+          : [processId].filter((id) => processManager.processInfos[id]);
+
       let exitStatus = constants.WASI_ESUCCESS;
       if (signalNumber !== constants.WASI_SIGKILL) {
         // For now, we support SigKill only
@@ -1170,7 +1178,7 @@ export default async function syscallCallback(
           `Process=${processId} send usupported singnal: ${signalNumber}!`
         );
         exitStatus = constants.WASI_EINVAL;
-      } else if (processManager.processInfos[processId] === undefined) {
+      } else if (targets.length === 0) {
         console.log(
           `Process=${processId} send singnal to process ${processId} that does not exist!`
         );
@@ -1179,14 +1187,40 @@ export default async function syscallCallback(
         // In bash:
         // When a command terminates on a fatal signal whose number is N,
         // Bash uses the value 128+N as the exit status.
-        await processManager.terminateProcess(
-          processId,
-          128 + signalNumber,
-          signalNumber
-        );
+        for (const target of targets) {
+          await processManager.terminateProcess(
+            target,
+            128 + signalNumber,
+            signalNumber
+          );
+        }
       }
 
       Atomics.store(lck, 0, exitStatus);
+      Atomics.notify(lck, 0);
+      break;
+    }
+    case "setpgid": {
+      const { sharedBuffer, pid, pgid } = data as SetpgidArgs;
+      const lck = new Int32Array(sharedBuffer, 0, 1);
+
+      Atomics.store(lck, 0, processManager.setProcessGroup(processId, pid, pgid));
+      Atomics.notify(lck, 0);
+      break;
+    }
+    case "getpgid": {
+      const { sharedBuffer, pid } = data as GetpgidArgs;
+      const lck = new Int32Array(sharedBuffer, 0, 1);
+      const result = new Int32Array(sharedBuffer, 4, 1);
+
+      const process = processManager.processInfos[pid === 0 ? processId : pid];
+      if (process !== undefined) result[0] = process.pgid;
+
+      Atomics.store(
+        lck,
+        0,
+        process !== undefined ? constants.WASI_ESUCCESS : constants.WASI_ESRCH
+      );
       Atomics.notify(lck, 0);
       break;
     }
@@ -1225,7 +1259,7 @@ export default async function syscallCallback(
         break;
       }
 
-      const err = await desc.ioctl(command, argBuffer);
+      const err = await desc.ioctl(command, argBuffer, processId);
 
       Atomics.store(lck, 0, err);
       Atomics.notify(lck, 0);

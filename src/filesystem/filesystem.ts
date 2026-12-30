@@ -247,7 +247,7 @@ export interface Descriptor {
    *
    * @returns status code
    */
-  ioctl(request: number, buf?: Uint8Array): Promise<number>;
+  ioctl(request: number, buf?: Uint8Array, workerId?: number): Promise<number>;
 
   /*
    * Add poll subscription
