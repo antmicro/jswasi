@@ -76,7 +76,9 @@ export async function createStdioFifos(tfs: TopLevelFs, prefix: string): Promise
     return success({ process: process.desc, kernel: kernel.desc });
   };
 
-  const { WASI_EXT_RIGHTS_STDIN: R, WASI_EXT_RIGHTS_STDOUT: W } = constants;
+  // Do not destructure `constants`, it would prevent esbuild from dropping the unused ones
+  const R = constants.WASI_EXT_RIGHTS_STDIN;
+  const W = constants.WASI_EXT_RIGHTS_STDOUT;
 
   const stdin = await openFifo("stdin", R, W, fifoMode.KERN_W);
   if (!stdin.ok) return stdin as Failure;
