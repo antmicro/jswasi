@@ -189,6 +189,8 @@ type ChildWaiter = {
 
 export class ProcessInfo {
   public shouldEcho = true;
+  // The parent terminated first and init took the process over
+  public isOrphan = false;
   // Process group, inherited from the parent
   public pgid: number;
   public terminationNotifier: EventSource | null = null;
@@ -593,6 +595,7 @@ export default class ProcessManager {
         process !== undefined &&
         process.id === process.tgid && // not a thread
         process.parentLock === null && // not a foreground process
+        !process.isOrphan &&
         this.isSelected(parent, selector, { pid: id, pgid: process.pgid })
       );
     });
@@ -646,7 +649,11 @@ export default class ProcessManager {
       parent.isForeground = process.isForeground;
       parent.children = parent.children.filter((child) => child !== id);
 
-      if (process.id === process.tgid && process.parentLock === null)
+      if (
+        process.id === process.tgid &&
+        process.parentLock === null &&
+        !process.isOrphan // init doesn't have to wait for them
+      )
         this.reportExitedChild(parent, {
           pid: id,
           pgid: process.pgid,
@@ -680,13 +687,30 @@ export default class ProcessManager {
     // the children so that they don't try to give the control back to it
     delete this.processInfos[id];
 
-    process.children.forEach((child) =>
-      this.terminateProcess(
-        child,
-        128 + constants.WASI_SIGKILL,
-        constants.WASI_SIGKILL
-      )
-    );
+    // Background children outlive their parent, init takes them over. Threads
+    // and foreground children don't: the parent waits for the latter in the
+    // spawn syscall, so terminating the parent has to stop them as well.
+    const init = this.processInfos[0];
+    process.children.forEach((childId) => {
+      const child = this.processInfos[childId];
+      if (child === undefined) return;
+
+      if (
+        init !== undefined &&
+        child.id === child.tgid &&
+        child.parentLock === null
+      ) {
+        child.parentId = init.id;
+        child.isOrphan = true;
+        init.children.push(childId);
+      } else {
+        this.terminateProcess(
+          childId,
+          128 + constants.WASI_SIGKILL,
+          constants.WASI_SIGKILL
+        );
+      }
+    });
 
     // notify parent that they can resume operation
     if (id !== 0 && process.parentLock != null) {

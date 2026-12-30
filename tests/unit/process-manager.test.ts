@@ -148,13 +148,45 @@ describe("Test waiting for child processes", () => {
     expect(manager.processInfos[INIT].children).toEqual([second, third]);
   });
 
-  test("Terminating a process should terminate all of its descendants", async () => {
+  test("Background children should outlive their parent", async () => {
+    const parent = await spawn(manager, INIT);
+    const child = await spawn(manager, parent);
+    const grandchild = await spawn(manager, child);
+    await manager.terminateProcess(parent);
+
+    expect(manager.processInfos[child].parentId).toBe(INIT);
+    expect(manager.processInfos[grandchild].parentId).toBe(child);
+    expect(manager.processInfos[INIT].children).toEqual([child]);
+  });
+
+  test("Init should not have to wait for the processes it took over", async () => {
+    const parent = await spawn(manager, INIT);
+    const child = await spawn(manager, parent);
+    await manager.terminateProcess(parent);
+    expect((await manager.waitForChild(INIT, ANY, 0)).child?.pid).toBe(parent);
+    expect((await manager.waitForChild(INIT, ANY, 0)).err).toBe(WASI_ECHILD);
+
+    await manager.terminateProcess(child);
+    expect(manager.processInfos[INIT].exitedChildren).toEqual([]);
+    expect(manager.processInfos[INIT].children).toEqual([]);
+  });
+
+  test("Foreground children and threads should terminate with their parent", async () => {
+    const parent = await spawn(manager, INIT);
+    const child = await spawn(manager, parent, new Int32Array(new SharedArrayBuffer(4)));
+    await spawn(manager, child, new Int32Array(new SharedArrayBuffer(4)));
+    await manager.spawnThread(parent, undefined, 0);
+    await manager.terminateProcess(parent);
+    expect(Object.keys(manager.processInfos)).toEqual([String(INIT)]);
+  });
+
+  test("All processes should terminate with init", async () => {
     const parent = await spawn(manager, INIT);
     await spawn(manager, parent);
     await spawn(manager, await spawn(manager, parent));
-    await spawn(manager, parent);
     await manager.terminateProcess(parent);
-    expect(Object.keys(manager.processInfos)).toEqual([String(INIT)]);
+    await manager.terminateProcess(INIT);
+    expect(manager.processInfos).toEqual({});
   });
 });
 
@@ -279,6 +311,13 @@ describe("Test process groups", () => {
     );
     press("\x04");
     expect((await read).buffer.byteLength).toBe(0);
+  });
+
+  test("Process taken over by init should not keep the terminal", async () => {
+    const parent = await spawn(manager, shell);
+    await spawn(manager, parent);
+    await manager.terminateProcess(parent);
+    expect(terminal.foregroundPid).toBe(shell);
   });
 
   test("Foreground group should be reset when its owner terminates", async () => {
