@@ -30,6 +30,7 @@ import {
   AttachSigIntArgs,
   CleanInodesArgs,
   KillArgs,
+  WaitpidArgs,
   IoctlArgs,
   ClockSub,
   PollEvent,
@@ -311,6 +312,10 @@ export default async function syscallCallback(
         break;
       }
 
+      // The process ID is known in advance, store it even if spawning fails so
+      // that the parent can wait for the process and get its exit code
+      Atomics.store(childPID, 0, processManager.nextProcessId);
+
       try {
         const id = await processManager.spawnProcess(
           processId,
@@ -322,7 +327,6 @@ export default async function syscallCallback(
           background,
           processManager.processInfos[processId].cwd,
         );
-        Atomics.store(childPID, 0, id);
         if (env["DEBUG"] === "1") {
           const newProcessName = path.split("/").slice(-1)[0];
           console.log(
@@ -1175,10 +1179,34 @@ export default async function syscallCallback(
         // In bash:
         // When a command terminates on a fatal signal whose number is N,
         // Bash uses the value 128+N as the exit status.
-        await processManager.terminateProcess(processId, 128 + signalNumber);
+        await processManager.terminateProcess(
+          processId,
+          128 + signalNumber,
+          signalNumber
+        );
       }
 
       Atomics.store(lck, 0, exitStatus);
+      Atomics.notify(lck, 0);
+      break;
+    }
+    case "waitpid": {
+      const { sharedBuffer, pid, options } = data as WaitpidArgs;
+
+      const lck = new Int32Array(sharedBuffer, 0, 1);
+      const result = new Int32Array(sharedBuffer, 4, 3);
+
+      const { err, child } = await processManager.waitForChild(
+        processId,
+        pid,
+        options
+      );
+
+      result[0] = child?.pid ?? 0;
+      result[1] = child?.exitCode ?? 0;
+      result[2] = child?.signal ?? 0;
+
+      Atomics.store(lck, 0, err);
       Atomics.notify(lck, 0);
       break;
     }

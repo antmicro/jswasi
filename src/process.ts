@@ -38,6 +38,7 @@ import {
   AttachSigIntArgs,
   MountArgs,
   KillArgs,
+  WaitpidArgs,
   IoctlArgs,
   FdRenumberArgs,
   EventType,
@@ -1209,6 +1210,38 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         return {
           exitStatus: Atomics.load(lck, 0),
           outputSize: 0,
+        };
+      }
+      case "waitpid": {
+        // wasi_ext_lib::waitpid needs: int pid, int exit_code, int signal
+        const outputSize = 12;
+        if (outputBuffer.byteLength < outputSize) {
+          return {
+            exitStatus: constants.WASI_ENOBUFS,
+            outputSize: 0,
+          };
+        }
+
+        const { pid, options }: { pid: number; options: number } =
+          JSON.parse(json);
+
+        const sharedBuffer = new SharedArrayBuffer(4 + outputSize);
+        const lck = new Int32Array(sharedBuffer, 0, 1);
+        lck[0] = -1;
+
+        workerConsoleLog(`waitpid(${pid}, ${options})`);
+
+        sendToKernel([
+          "waitpid",
+          { sharedBuffer, pid, options } as WaitpidArgs,
+        ]);
+        Atomics.wait(lck, 0, -1);
+
+        outputBuffer.set(new Uint8Array(sharedBuffer, 4, outputSize), 0);
+
+        return {
+          exitStatus: Atomics.load(lck, 0),
+          outputSize,
         };
       }
       case "ioctl": {

@@ -204,6 +204,12 @@ export type CleanInodesArgs = {
   sharedBuffer: SharedArrayBuffer;
 };
 
+export type WaitpidArgs = {
+  sharedBuffer: SharedArrayBuffer;
+  pid: number;
+  options: number;
+};
+
 export type KillArgs = {
   sharedBuffer: SharedArrayBuffer;
   processId: number;

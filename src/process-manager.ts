@@ -170,11 +170,30 @@ export class FdTable {
 
 type TTY = { maj: number; min: number } | null;
 
+// Final state of a child process
+export type ExitedChild = {
+  pid: number;
+  // Value passed to proc_exit or 128 + signal if the process was killed
+  exitCode: number;
+  // Number of the signal that killed the process or 0 if it exited on its own
+  signal: number;
+};
+
+export type WaitResult = { err: number; child?: ExitedChild };
+
+type ChildWaiter = {
+  pid: number;
+  resolve: (result: WaitResult) => void;
+};
+
 export class ProcessInfo {
   public shouldEcho = true;
   public terminationNotifier: EventSource | null = null;
   public timestamp: number;
   children: number[];
+  // Background children that terminated, but nobody waited for them yet
+  public exitedChildren: ExitedChild[] = [];
+  public childWaiters: ChildWaiter[] = [];
 
   constructor(
     public id: number,
@@ -480,7 +499,69 @@ export default class ProcessManager {
     return id;
   }
 
-  async terminateProcess(id: number, exitNo: number = 0) {
+  // Wait for a background child of `parentId` to terminate and forget it.
+  // `pid` is the ID of the child or -1 for any child. Foreground children are
+  // not reported here, the spawn syscall itself waits for them.
+  waitForChild(
+    parentId: number,
+    pid: number,
+    options: number
+  ): Promise<WaitResult> {
+    const parent = this.processInfos[parentId];
+
+    const index = parent.exitedChildren.findIndex(
+      (child) => pid === -1 || child.pid === pid
+    );
+    if (index !== -1) {
+      const [child] = parent.exitedChildren.splice(index, 1);
+      return Promise.resolve({ err: constants.WASI_ESUCCESS, child });
+    }
+
+    const canWait = parent.children.some(
+      (id) => (pid === -1 || id === pid) && this.isWaitable(id)
+    );
+    if (!canWait) return Promise.resolve({ err: constants.WASI_ECHILD });
+
+    if ((options & constants.WASI_EXT_WNOHANG) !== 0)
+      return Promise.resolve({ err: constants.WASI_ESUCCESS });
+
+    return new Promise((resolve) => {
+      parent.childWaiters.push({ pid, resolve });
+    });
+  }
+
+  private isWaitable(id: number): boolean {
+    const process = this.processInfos[id];
+    return (
+      process !== undefined &&
+      process.id === process.tgid && // not a thread
+      process.parentLock === null // not a foreground process
+    );
+  }
+
+  private reportExitedChild(parent: ProcessInfo, child: ExitedChild) {
+    const index = parent.childWaiters.findIndex(
+      (waiter) => waiter.pid === -1 || waiter.pid === child.pid
+    );
+    if (index === -1) {
+      parent.exitedChildren.push(child);
+      return;
+    }
+
+    const [waiter] = parent.childWaiters.splice(index, 1);
+    waiter.resolve({ err: constants.WASI_ESUCCESS, child });
+
+    // Other waiters might have just lost the last child they could wait for
+    parent.childWaiters = parent.childWaiters.filter(({ pid, resolve }) => {
+      const canWait = parent.children.some(
+        (id) => (pid === -1 || id === pid) && this.isWaitable(id)
+      );
+      if (!canWait) resolve({ err: constants.WASI_ECHILD });
+      return canWait;
+    });
+  }
+
+  async terminateProcess(id: number, exitNo: number = 0, signal: number = 0) {
     const process = this.processInfos[id];
 
     // We are exiting normally, but were killed with SIGKILL by the parent
@@ -495,12 +576,12 @@ export default class ProcessManager {
       this.processInfos[id].fds.tearDown();
 
     if (process.parentId !== null && this.processInfos[process.parentId] !== undefined) {
-      this.processInfos[this.processInfos[id].parentId].isForeground =
-        process.isForeground;
-      this.processInfos[process.parentId].children.splice(
-        process.children.indexOf(id),
-        1
-      );
+      const parent = this.processInfos[process.parentId];
+      parent.isForeground = process.isForeground;
+      parent.children = parent.children.filter((child) => child !== id);
+
+      if (process.id === process.tgid && process.parentLock === null)
+        this.reportExitedChild(parent, { pid: id, exitCode: exitNo, signal });
 
       // Pass foreground process id to the terminal driver
       if (process.isForeground && process.tty !== null) {
@@ -511,8 +592,17 @@ export default class ProcessManager {
     }
 
     process.worker.terminate();
+
+    // remove process from process array, this has to be done before terminating
+    // the children so that they don't try to give the control back to it
+    delete this.processInfos[id];
+
     process.children.forEach((child) =>
-      this.terminateProcess(child, 128 + constants.WASI_SIGKILL)
+      this.terminateProcess(
+        child,
+        128 + constants.WASI_SIGKILL,
+        constants.WASI_SIGKILL
+      )
     );
 
     // notify parent that they can resume operation
@@ -525,9 +615,6 @@ export default class ProcessManager {
       window.alive = false;
       window.exitCode = exitNo;
     }
-
-    // remove process from process array
-    delete this.processInfos[id];
   }
 
   publishEvent(events: EventType, pid: number) {
@@ -536,7 +623,11 @@ export default class ProcessManager {
       events & constants.WASI_EXT_EVENT_SIGINT &&
       !this.processInfos[pid].terminationNotifier
     ) {
-      this.terminateProcess(pid, 128 + constants.WASI_EXT_EVENT_SIGINT);
+      this.terminateProcess(
+        pid,
+        128 + constants.WASI_EXT_EVENT_SIGINT,
+        constants.WASI_EXT_EVENT_SIGINT
+      );
       return;
     }
 

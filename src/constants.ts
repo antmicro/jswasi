@@ -257,6 +257,9 @@ export const WASI_EXT_EVENTS_NUM = 2;
 export const WASI_EXT_EVENT_WINCH = 1 << 0;
 export const WASI_EXT_EVENT_SIGINT = 1 << 1;
 
+// Options of the waitpid extended syscall
+export const WASI_EXT_WNOHANG = 1;
+
 export const WASI_EXT_REDIRECT_TYPE_READ = 0;
 export const WASI_EXT_REDIRECT_TYPE_WRITE = 1;
 export const WASI_EXT_REDIRECT_TYPE_APPEND = 2;
