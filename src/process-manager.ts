@@ -214,6 +214,8 @@ export class ProcessInfo {
   public isOrphan = false;
   // Process group, inherited from the parent
   public pgid: number;
+  // Session, inherited from the parent
+  public sid: number;
   // Masks of signals, bit n stands for signal n. The process itself has to run
   // the handlers of caught signals, so they are only collected here.
   public caughtSignals = 0;
@@ -272,6 +274,7 @@ export class ProcessInfo {
     this.timestamp = new Date().getTime();
     this.children = [];
     this.pgid = id;
+    this.sid = id;
   }
 
   // The kernel does not reply to a syscall before it is done, so the process
@@ -297,6 +300,8 @@ export class ProcessInfo {
 
 export default class ProcessManager {
   public nextProcessId = 0;
+  // The process that can't be killed by accident and takes over orphans
+  public initPid = 0;
   // CPU time of the processes that do not exist anymore
   public terminatedCpuTime = 0;
   // Average number of running processes in the last 1, 5 and 15 minutes
@@ -377,6 +382,7 @@ export default class ProcessManager {
     if (parentId !== null) {
       const parent = this.processInfos[parentId];
       this.processInfos[id].pgid = parent.pgid;
+      this.processInfos[id].sid = parent.sid;
       this.processInfos[id].ignoredSignals = parent.ignoredSignals;
     }
 
@@ -573,6 +579,7 @@ export default class ProcessManager {
     );
 
     this.processInfos[id].pgid = process.pgid;
+    this.processInfos[id].sid = process.sid;
 
     process["children"].push(id);
 
@@ -615,6 +622,19 @@ export default class ProcessManager {
       .map((process) => process.id);
   }
 
+  // Has to be called before the first process starts
+  setInitPid(pid: number) {
+    this.initPid = pid;
+    this.nextProcessId = pid;
+  }
+
+  // All processes except init and the given one
+  otherProcesses(pid: number): number[] {
+    return Object.values(this.processInfos)
+      .filter(({ id, tgid }) => id === tgid && id !== this.initPid && id !== pid)
+      .map(({ id }) => id);
+  }
+
   // `pid` equal to 0 is the calling process, `pgid` equal to 0 makes the
   // process a leader of a new group
   setProcessGroup(callerId: number, pid: number, pgid: number): number {
@@ -626,6 +646,18 @@ export default class ProcessManager {
     if (pgid < 0) return constants.WASI_EINVAL;
 
     process.pgid = pgid === 0 ? id : pgid;
+    return constants.WASI_ESUCCESS;
+  }
+
+  // Make the process a leader of a new session and process group. Unlike in
+  // POSIX, it keeps the terminal of its parent.
+  createSession(pid: number): number {
+    const process = this.processInfos[pid];
+    if (process.pgid === pid && process.parentId !== null)
+      return constants.WASI_EPERM;
+
+    process.pgid = pid;
+    process.sid = pid;
     return constants.WASI_ESUCCESS;
   }
 
@@ -644,7 +676,7 @@ export default class ProcessManager {
 
     if (signal !== constants.WASI_SIGKILL) {
       if (signal === constants.WASI_SIGSTOP) {
-        if (pid !== 0) this.stopProcess(process, signal);
+        if (pid !== this.initPid) this.stopProcess(process, signal);
         return constants.WASI_ESUCCESS;
       }
       // It is continued even if it ignores the signal
@@ -668,7 +700,7 @@ export default class ProcessManager {
 
       if (
         (STOP_BY_DEFAULT & bit) !== 0 &&
-        pid !== 0 &&
+        pid !== this.initPid &&
         this.hasJobControl(process.pgid)
       ) {
         this.stopProcess(process, signal);
@@ -676,7 +708,7 @@ export default class ProcessManager {
       }
 
       // Like in Linux, init gets only signals that it has a handler for
-      if ((IGNORED_BY_DEFAULT & bit) !== 0 || pid === 0)
+      if ((IGNORED_BY_DEFAULT & bit) !== 0 || pid === this.initPid)
         return constants.WASI_ESUCCESS;
     }
 
@@ -696,8 +728,8 @@ export default class ProcessManager {
   }
 
   // Check if there is a shell that can continue the process group. It is
-  // a parent of a process from the group that is not in the group itself and
-  // that does not get stopped by the terminal. Without it, a stopped process
+  // a parent of a process from the group that is not in the group itself, but
+  // in the same session, and that does not get stopped by the terminal. Without it, a stopped process
   // would hang forever.
   private hasJobControl(pgid: number): boolean {
     return this.processesInGroup(pgid).some((id) => {
@@ -707,6 +739,7 @@ export default class ProcessManager {
         parent !== undefined &&
         !process.isOrphan &&
         parent.pgid !== pgid &&
+        parent.sid === process.sid &&
         ((parent.caughtSignals | parent.ignoredSignals) &
           (1 << constants.WASI_SIGTSTP)) !==
           0
@@ -1091,7 +1124,7 @@ export default class ProcessManager {
     // Background children outlive their parent, init takes them over. Threads
     // and foreground children don't: the parent waits for the latter in the
     // spawn syscall, so terminating the parent has to stop them as well.
-    const init = this.processInfos[0];
+    const init = this.processInfos[this.initPid];
     process.children.forEach((childId) => {
       const child = this.processInfos[childId];
       if (child === undefined) return;
@@ -1128,13 +1161,13 @@ export default class ProcessManager {
     }
 
     // notify parent that they can resume operation
-    if (id !== 0 && process.parentLock != null) {
+    if (id !== this.initPid && process.parentLock != null) {
       Atomics.store(process.parentLock, 0, exitNo);
       Atomics.notify(process.parentLock, 0);
       parent?.leaveSyscall();
     }
 
-    if (id=== 0) {
+    if (id === this.initPid) {
       window.alive = false;
       window.exitCode = exitNo;
     }

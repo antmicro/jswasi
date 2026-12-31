@@ -61,7 +61,10 @@ In the minified mode, the `Jswasi` object is defined as a `window` object proper
 
 The kernel supports a basic configuration that allows to configure the root filesystem and the init system:
 
-- `init`: a list of arguments to execute the init system
+- `init`: the path of the init system
+- `initArgs`: a list of arguments to execute the init system
+- `initPid`: PID of the init system, 0 by default. Init systems made for Linux need 1.
+- `console`: a device to use as standard input, output and error of the init system, for instance `/dev/ttyH0`. By default, it has to open them on its own.
 - `rootfs`: the url of the rootfs archive to use
 - `fsType`: the type of the filesystem to mount at `/`
 - `opts`: options specific to the chosen filesystem.

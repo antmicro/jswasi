@@ -88,6 +88,8 @@ export type SpawnArgs = {
   ignoredSignals?: number;
   // The program replaces its parent, like after exec() in POSIX
   exec?: boolean;
+  // Start a background program in a new session, so also in a new process group
+  session?: boolean;
   // Process group of a background program, inherited by default, 0 is a new one
   pgid?: number;
   // Make the process group of a background program the foreground one
@@ -239,6 +241,10 @@ export type SetTimerArgs = {
   value?: number;
   // Milliseconds between the next signals, 0 for a single one
   interval?: number;
+};
+
+export type SetsidArgs = {
+  sharedBuffer: SharedArrayBuffer;
 };
 
 export type SetpgidArgs = {

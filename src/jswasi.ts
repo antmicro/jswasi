@@ -249,6 +249,24 @@ export class Jswasi {
       });
     }
 
+    if (config.console !== undefined && !pipeStdio) {
+      const { err, desc } = await this.topLevelFs.open(
+        config.console,
+        constants.WASI_LOOKUPFLAGS_SYMLINK_FOLLOW,
+        0,
+        0,
+        constants.WASI_EXT_RIGHTS_STDIN | constants.WASI_EXT_RIGHTS_STDOUT
+      );
+      if (err === constants.WASI_ESUCCESS) {
+        for (const fd of [0, 1, 2]) fds[fd] = new DescriptorEntry(desc);
+      } else {
+        this.__printk(`Could not open the console ${config.console}`);
+      }
+    }
+
+    if (config.initPid !== undefined)
+      this.processManager.setInitPid(config.initPid);
+
     this.__printk('Starting init');
     await this.processManager.spawnProcess(
       null, // parent_id
@@ -264,7 +282,7 @@ export class Jswasi {
     );
 
     if (stdio)
-      return { ...stdio.kernel, pid: 0 }; // init is always process 0
+      return { ...stdio.kernel, pid: this.processManager.initPid };
   }
 
   // setup filesystem
@@ -418,6 +436,11 @@ function initServiceWorker(): Promise<boolean> {
 type KernelConfig = {
   init: string;
   initArgs: string[];
+  // PID of the init system, 0 by default
+  initPid?: number;
+  // Device used as stdin, stdout and stderr of the init system. By default
+  // it has to open them on its own.
+  console?: string;
   rootfs: string;
   mountConfig: MountConfig;
 };

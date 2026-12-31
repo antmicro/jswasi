@@ -458,7 +458,7 @@ class StatFile extends AbstractProcFile {
 
     const fields = [
       this.pid, `(${comm})`, getState(info), getParentId(info) ?? 0, pgrp,
-      0, // session
+      info.sid,
       ttyNumber, tpgid,
       0, 0, 0, 0, 0, // flags, minflt, cminflt, majflt, cmajflt
       utime, stime, cutime, cstime, priority, nice, getThreads(info),

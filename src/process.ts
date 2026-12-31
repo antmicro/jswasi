@@ -44,6 +44,7 @@ import {
   SetTimerArgs,
   FilestatSetSizeArgs,
   SetpgidArgs,
+  SetsidArgs,
   GetpgidArgs,
   IoctlArgs,
   FdRenumberArgs,
@@ -881,6 +882,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           exec,
           pgid,
           foreground,
+          session,
         }: {
           path: string;
           args: string[];
@@ -900,6 +902,8 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           // a new one, and if it should become the foreground group.
           pgid?: number;
           foreground?: boolean;
+          // Optional, only with background, start the program in a new session
+          session?: boolean;
         } = JSON.parse(json);
         workerConsoleLog(
           `${path} ${args} ${extended_env} ${background} ${redirects_ptr}, ${n_redirects}`,
@@ -978,6 +982,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
             exec,
             pgid,
             foreground,
+            session,
           } as SpawnArgs,
         ]);
 
@@ -1381,6 +1386,21 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         workerConsoleLog(`setpgid(${pid}, ${pgid})`);
 
         sendToKernel(["setpgid", { sharedBuffer, pid, pgid } as SetpgidArgs]);
+        Atomics.wait(lck, 0, -1);
+
+        return {
+          exitStatus: Atomics.load(lck, 0),
+          outputSize: 0,
+        };
+      }
+      case "setsid": {
+        const sharedBuffer = new SharedArrayBuffer(4);
+        const lck = new Int32Array(sharedBuffer, 0, 1);
+        lck[0] = -1;
+
+        workerConsoleLog("setsid()");
+
+        sendToKernel(["setsid", { sharedBuffer } as SetsidArgs]);
         Atomics.wait(lck, 0, -1);
 
         return {

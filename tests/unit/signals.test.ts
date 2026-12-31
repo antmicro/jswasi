@@ -110,6 +110,37 @@ describe("Test default signal actions", () => {
   });
 });
 
+describe("Test PID of init", () => {
+  test("Init with another PID should have the same rights", async () => {
+    manager = new ProcessManager("process.js", tfs, new DriverManager());
+    manager.setInitPid(1);
+    const init = await spawn(null);
+    const parent = await spawn(init);
+    const child = await spawn(parent);
+    expect([init, parent, child]).toEqual([1, 2, 3]);
+
+    for (const signal of [WASI_SIGTERM, WASI_SIGSTOP]) manager.sendSignal(init, signal);
+    expect([isAlive(init), manager.isStopped(init)]).toEqual([true, false]);
+
+    manager.sendSignal(parent, WASI_SIGKILL);
+    expect(manager.processInfos[child].parentId).toBe(init);
+    expect(globals.window.alive).toBeUndefined();
+    await manager.terminateProcess(init, 3);
+    expect(globals.window).toMatchObject({ alive: false, exitCode: 3 });
+  });
+});
+
+describe("Test signals to all processes", () => {
+  test("Init and the caller should not get the signal", async () => {
+    const child = await spawn(pid);
+    const { err } = await syscall(pid, "kill", { processId: -1, signalNumber: WASI_SIGKILL });
+    expect(err).toBe(WASI_ESUCCESS);
+    expect([INIT, 1, pid, child].map(isAlive)).toEqual([true, false, true, false]);
+    expect((await syscall(pid, "kill", { processId: -1, signalNumber: WASI_SIGKILL })).err)
+      .toBe(WASI_ESRCH);
+  });
+});
+
 describe("Test caught and ignored signals", () => {
   test("Process should see pending signals in the shared memory", async () => {
     const { signalState } = manager.processInfos[pid];
@@ -462,6 +493,29 @@ describe("Test stopped processes", () => {
     expect(sleep.result.out[0]).toBe(1);
     expect(performance.now() - begin).toBeGreaterThan(190);
     expect(performance.now() - begin).toBeLessThan(290);
+  });
+});
+
+describe("Test sessions", () => {
+  test("Session should be inherited and a new one should have a new group", async () => {
+    expect((await syscall(pid, "setsid")).err).toBe(WASI_ESUCCESS);
+    const child = await spawn(pid);
+    expect([pid, child].map((id) => manager.processInfos[id].sid)).toEqual([pid, pid]);
+    expect((await syscall(pid, "setsid")).err).toBe(constants.WASI_EPERM);
+
+    const sharedBuffer = new SharedArrayBuffer(8);
+    await syscallCallback({ data: [pid, "spawn", {
+      sharedBuffer, path: "/program", args: [], env: {}, background: true, redirects: [], session: true,
+    }] } as MessageEvent, manager);
+    const other = new Int32Array(sharedBuffer)[1];
+    expect(manager.processInfos[other]).toMatchObject({ sid: other, pgid: other, parentId: pid });
+  });
+
+  test("Shell should not control jobs of other sessions", async () => {
+    await setActions(INIT, 0, bit(constants.WASI_SIGTSTP));
+    await syscall(pid, "setsid");
+    await kill(pid, constants.WASI_SIGTSTP);
+    expect(manager.isStopped(pid)).toBe(false);
   });
 });
 

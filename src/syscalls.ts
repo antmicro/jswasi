@@ -36,6 +36,7 @@ import {
   SetTimerArgs,
   FilestatSetSizeArgs,
   SetpgidArgs,
+  SetsidArgs,
   GetpgidArgs,
   IoctlArgs,
   ClockSub,
@@ -216,7 +217,7 @@ async function handleSyscall(
       break;
     }
     case "spawn": {
-      const { path, args, env, sharedBuffer, background, redirects, argv0, ignoredSignals, exec, pgid, foreground } =
+      const { path, args, env, sharedBuffer, background, redirects, argv0, ignoredSignals, exec, pgid, foreground, session } =
         data as SpawnArgs;
       const parentLck = new Int32Array(sharedBuffer, 0, 1);
       const childPID = new Int32Array(sharedBuffer, 4, 1);
@@ -380,7 +381,8 @@ async function handleSyscall(
         if (ignoredSignals !== undefined && child !== undefined)
           child.ignoredSignals = ignoredSignals;
         if (background && child !== undefined) {
-          if (pgid !== undefined)
+          if (session) processManager.createSession(child.id);
+          else if (pgid !== undefined)
             processManager.setProcessGroup(processId, child.id, pgid);
           const terminal = processManager.getTerminal(child.tty);
           if (foreground && terminal !== undefined)
@@ -1259,11 +1261,14 @@ async function handleSyscall(
       const { sharedBuffer, processId, signalNumber } = data as KillArgs;
       const lck = new Int32Array(sharedBuffer, 0, 1);
 
-      // Negative ID denotes a process group
-      const targets =
-        processId < -1
-          ? processManager.processesInGroup(-processId)
-          : [processId].filter((id) => processManager.processInfos[id]);
+      const [caller] = event.data;
+
+      // Negative ID denotes a process group, -1 stands for all processes
+      let targets = [processId];
+      if (processId === -1) targets = processManager.otherProcesses(caller);
+      else if (processId < 0)
+        targets = processManager.processesInGroup(-processId);
+      targets = targets.filter((id) => processManager.processInfos[id]);
 
       let exitStatus = constants.WASI_ESRCH;
       for (const target of targets) {
@@ -1273,7 +1278,6 @@ async function handleSyscall(
       }
 
       // The process might have stopped itself
-      const [caller] = event.data;
       await processManager.whenContinued(caller);
 
       Atomics.store(lck, 0, exitStatus);
@@ -1309,6 +1313,14 @@ async function handleSyscall(
       const lck = new Int32Array(sharedBuffer, 0, 1);
 
       Atomics.store(lck, 0, processManager.setProcessGroup(processId, pid, pgid));
+      Atomics.notify(lck, 0);
+      break;
+    }
+    case "setsid": {
+      const { sharedBuffer } = data as SetsidArgs;
+      const lck = new Int32Array(sharedBuffer, 0, 1);
+
+      Atomics.store(lck, 0, processManager.createSession(processId));
       Atomics.notify(lck, 0);
       break;
     }

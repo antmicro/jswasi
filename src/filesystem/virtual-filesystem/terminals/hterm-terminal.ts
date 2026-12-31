@@ -190,7 +190,7 @@ export class HtermDeviceDriver implements TerminalDriver {
             await processManager.filesystem.addMountFs(tmp_mount, filesystem);
             // this process is spawned as a child of init, this isn't very elegant
             await processManager.spawnProcess(
-              0, // parent_id
+              processManager.initPid, // parent_id
               null, // parent_lock
               "/usr/bin/wash",
               new FdTable({
