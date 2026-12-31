@@ -50,7 +50,7 @@ export function msToNs(ms: number): bigint {
 }
 
 // setTimeout treats longer delays as 0
-const MAX_TIMER_DELAY = 2 ** 31 - 1;
+export const MAX_TIMER_DELAY = 2 ** 31 - 1;
 
 // Convert time to a setTimeout delay, round it up so that it never ends early
 export function nsToTimerDelay(ns: bigint): number {

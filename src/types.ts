@@ -233,6 +233,14 @@ export type TakeSignalsArgs = {
   wait: boolean;
 };
 
+export type SetTimerArgs = {
+  sharedBuffer: SharedArrayBuffer;
+  // Milliseconds, 0 disarms the timer. It does not change if it is undefined.
+  value?: number;
+  // Milliseconds between the next signals, 0 for a single one
+  interval?: number;
+};
+
 export type SetpgidArgs = {
   sharedBuffer: SharedArrayBuffer;
   pid: number;

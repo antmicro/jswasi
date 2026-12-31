@@ -464,3 +464,54 @@ describe("Test stopped processes", () => {
     expect(performance.now() - begin).toBeLessThan(290);
   });
 });
+
+describe("Test timers", () => {
+  const { WASI_SIGALRM } = constants;
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const setTimer = async (value?: number, interval?: number) =>
+    Array.from((await syscall(pid, "set_timer", { value, interval }, 8)).out);
+
+  test("Timer should send a signal once", async () => {
+    await setActions(pid, bit(WASI_SIGALRM));
+    expect(await setTimer(50)).toEqual([0, 0]);
+    expect(await takeSignals(pid)).toBe(0);
+    await sleep(80);
+    expect(await takeSignals(pid)).toBe(bit(WASI_SIGALRM));
+    await sleep(80);
+    expect(await takeSignals(pid)).toBe(0);
+    expect(await setTimer()).toEqual([0, 0]);
+  });
+
+  test("Timer should send signals periodically", async () => {
+    await setActions(pid, bit(WASI_SIGALRM));
+    await setTimer(10, 20);
+    for (let i = 0; i < 3; i++)
+      expect(await takeSignals(pid, true)).toBe(bit(WASI_SIGALRM));
+    expect((await setTimer(0))[1]).toBe(20);
+    await sleep(50);
+    expect(await takeSignals(pid)).toBe(0);
+  });
+
+  test("Setting a timer should replace the previous one", async () => {
+    await setActions(pid, bit(WASI_SIGALRM));
+    await setTimer(10);
+    const [left] = await setTimer(3_000_000_000);
+    expect(left).toBeGreaterThan(0);
+    expect(left).toBeLessThanOrEqual(10);
+    await sleep(40);
+    expect(await takeSignals(pid)).toBe(0);
+    expect((await setTimer(0))[0]).toBeGreaterThan(2_999_000_000);
+  });
+
+  test("Signal of a timer should terminate a process without a handler", async () => {
+    await setTimer(10);
+    expect(await status(pid)).toMatchObject({ signal: WASI_SIGALRM });
+  });
+
+  test("Timer should end with the process", async () => {
+    await setTimer(10, 10);
+    await kill(pid, WASI_SIGKILL);
+    await sleep(40);
+    expect(await status(pid)).toMatchObject({ signal: WASI_SIGKILL });
+  });
+});

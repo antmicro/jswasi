@@ -14,6 +14,7 @@ import {
   getWasmImportedMemoryInfo,
   ModuleMemoryInfo,
 } from "./memory-import.js";
+import { MAX_TIMER_DELAY } from "./utils.js";
 
 export const DEFAULT_WORK_DIR = "/home/ant";
 export const DEFAULT_ENV = {
@@ -225,6 +226,13 @@ export class ProcessInfo {
   public execChild: number | null = null;
   // Called when the process is continued, null if it is not stopped
   public continueWaiters: (() => void)[] | null = null;
+  // Sends SIGALRM. `end` is a point in time and `interval` is a duration, both
+  // in milliseconds.
+  public timer: {
+    end: number;
+    interval: number;
+    timeout: ReturnType<typeof setTimeout>;
+  } | null = null;
   // The syscall in progress was withdrawn only because the process was stopped
   public shouldRestart = false;
   // Stopping or continuing that the parent has not been told about yet
@@ -820,6 +828,45 @@ export default class ProcessManager {
     }
   }
 
+  // Send SIGALRM after `value` milliseconds and then every `interval`
+  // milliseconds if it is not 0. `value` equal to 0 disarms the timer.
+  setTimer(pid: number, value: number, interval: number) {
+    const process = this.processInfos[pid];
+    clearTimeout(process.timer?.timeout);
+    process.timer = null;
+    if (value <= 0) return;
+
+    this.armTimer(process, performance.now() + value, interval);
+  }
+
+  // Time left to the next signal, 0 if the timer is not armed
+  getTimer(pid: number): { value: number; interval: number } {
+    const { timer } = this.processInfos[pid];
+    if (timer === null) return { value: 0, interval: 0 };
+    return {
+      value: Math.max(1, Math.ceil(timer.end - performance.now())),
+      interval: timer.interval,
+    };
+  }
+
+  private armTimer(process: ProcessInfo, end: number, interval: number) {
+    const left = Math.max(0, Math.ceil(end - performance.now()));
+    const timeout = setTimeout(() => {
+      // setTimeout has a limit, a long timer needs a few of them
+      if (left > MAX_TIMER_DELAY) {
+        this.armTimer(process, end, interval);
+        return;
+      }
+
+      process.timer = null;
+      // Skip the periods that have passed, the signal can be pending only once
+      if (interval > 0)
+        this.armTimer(process, Math.max(end + interval, performance.now()), interval);
+      this.sendSignal(process.id, constants.WASI_SIGALRM);
+    }, Math.min(left, MAX_TIMER_DELAY));
+    process.timer = { end, interval, timeout };
+  }
+
   // Return pending signals and forget them. If there are none and `wait` is
   // set, wait for any.
   async takeSignals(pid: number, wait: boolean): Promise<number> {
@@ -989,6 +1036,7 @@ export default class ProcessManager {
     if (terminal?.foregroundGroup?.owner === id)
       terminal.foregroundGroup = null;
 
+    clearTimeout(process.timer?.timeout);
     process.worker.terminate();
 
     // remove process from process array, this has to be done before terminating

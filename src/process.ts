@@ -41,6 +41,7 @@ import {
   WaitpidArgs,
   SignalActionsArgs,
   TakeSignalsArgs,
+  SetTimerArgs,
   FilestatSetSizeArgs,
   SetpgidArgs,
   GetpgidArgs,
@@ -1321,6 +1322,39 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         workerConsoleLog(`take_signals(${wait})`);
 
         sendToKernel(["take_signals", { sharedBuffer, wait } as TakeSignalsArgs]);
+        Atomics.wait(lck, 0, -1);
+
+        outputBuffer.set(new Uint8Array(sharedBuffer, 4, outputSize), 0);
+
+        return {
+          exitStatus: Atomics.load(lck, 0),
+          outputSize,
+        };
+      }
+      case "set_timer": {
+        // Arms the timer that sends SIGALRM if `value` is present and returns
+        // the previous state in milliseconds: uint32 value, uint32 interval
+        const outputSize = 8;
+        if (outputBuffer.byteLength < outputSize) {
+          return {
+            exitStatus: constants.WASI_ENOBUFS,
+            outputSize: 0,
+          };
+        }
+
+        const { value, interval }: { value?: number; interval?: number } =
+          JSON.parse(json);
+
+        const sharedBuffer = new SharedArrayBuffer(4 + outputSize);
+        const lck = new Int32Array(sharedBuffer, 0, 1);
+        lck[0] = -1;
+
+        workerConsoleLog(`set_timer(${value}, ${interval})`);
+
+        sendToKernel([
+          "set_timer",
+          { sharedBuffer, value, interval } as SetTimerArgs,
+        ]);
         Atomics.wait(lck, 0, -1);
 
         outputBuffer.set(new Uint8Array(sharedBuffer, 4, outputSize), 0);

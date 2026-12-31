@@ -33,6 +33,7 @@ import {
   WaitpidArgs,
   SignalActionsArgs,
   TakeSignalsArgs,
+  SetTimerArgs,
   FilestatSetSizeArgs,
   SetpgidArgs,
   GetpgidArgs,
@@ -1328,6 +1329,21 @@ export default async function syscallCallback(
         processId,
         wait
       );
+
+      Atomics.store(lck, 0, constants.WASI_ESUCCESS);
+      Atomics.notify(lck, 0);
+      break;
+    }
+    case "set_timer": {
+      const { sharedBuffer, value, interval } = data as SetTimerArgs;
+      const lck = new Int32Array(sharedBuffer, 0, 1);
+      const previous = new Uint32Array(sharedBuffer, 4, 2);
+
+      const timer = processManager.getTimer(processId);
+      previous[0] = timer.value;
+      previous[1] = timer.interval;
+      if (value !== undefined)
+        processManager.setTimer(processId, value, interval ?? 0);
 
       Atomics.store(lck, 0, constants.WASI_ESUCCESS);
       Atomics.notify(lck, 0);
