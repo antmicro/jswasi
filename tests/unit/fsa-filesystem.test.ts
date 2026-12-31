@@ -153,7 +153,7 @@ const fsaAdapter: FsTestAdapter = {
       Promise.resolve({
         getFileHandle: (_a: string, _b: Object) => Promise.resolve({}),
         getDirectoryHandle: (_a: string, _b: Object) => {
-          throw new MockError(constants.WASI_ENOENT);
+          throw new MockError(constants.WASI_ENOTDIR);
         },
         removeEntry: (_a: string, _b: Object) => Promise.resolve(),
       }),
@@ -165,9 +165,7 @@ const fsaAdapter: FsTestAdapter = {
       getFile: () =>
         Promise.resolve({
           size: 0,
-          slice: () => ({
-            arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)),
-          }),
+          arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)),
         }),
       createWritable: () =>
         Promise.resolve({
@@ -179,6 +177,9 @@ const fsaAdapter: FsTestAdapter = {
     jest.spyOn(fsaUtils, "getTopLevelHandle").mockReturnValue(
       Promise.resolve({
         getFileHandle: () => Promise.resolve(mockFileHandle),
+        getDirectoryHandle: () => {
+          throw new MockError(constants.WASI_ENOTDIR);
+        },
         removeEntry: () => Promise.resolve(),
       } as any),
     );

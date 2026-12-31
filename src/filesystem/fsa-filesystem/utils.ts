@@ -1,13 +1,5 @@
 import * as constants from "../../constants.js";
 
-export async function initMetadataPath(handle: FileSystemHandle): Promise<string> {
-  const components = await (
-    await navigator.storage.getDirectory()
-  // @ts-ignore
-  ).resolve(handle);
-  return components.join("/");
-}
-
 export async function getTopLevelHandle(name: string, create: boolean): Promise<FileSystemDirectoryHandle> {
   return navigator.storage.getDirectory().then(async dir => {
     return await dir.getDirectoryHandle(name, {

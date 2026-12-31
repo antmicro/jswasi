@@ -9,37 +9,24 @@ import {
   getInodeRandom,
   FilesystemSpace,
 } from "../filesystem.js";
-import { stringToBool, basename, dirname, msToNs } from "../../utils.js";
+import { stringToBool, basename, msToNs } from "../../utils.js";
 import * as constants from "../../constants.js";
-import {
-  listStoredKeys,
-  delStoredData,
-  getStoredData,
-  setStoredData,
-} from "./metadata.js";
-
+import { getStoredData, setStoredData } from "./metadata.js";
+import { MetadataCache, StoredFilestat } from "./metadata-cache.js";
+import { FsaFile } from "./fsa-file.js";
 import {
   createNamedFifo,
   openNamedFifo,
 } from "../virtual-filesystem/devices/named-fifo.js";
 // @ts-ignore
 import * as vfs from "../../third_party/vfs.js";
-import { initMetadataPath, mapErr, getTopLevelHandle, getHostDirectoryHandle } from "./utils.js";
+import { mapErr, getTopLevelHandle, getHostDirectoryHandle } from "./utils.js";
 import {
   FsaDirectoryDescriptor,
   FsaFileDescriptor,
-  initializeFsaDesc
+  FsaNode,
 } from "./fsa-descriptors.js";
 
-
-/**
- * Returns wasi error code corresponding to a given DOMException
- *
- * @param e - DOMException instance
- * @param isDir - some error variants differ depending on whether a directory or a file was requested
- *
- * @returns wasi error code
- */
 type FsaFilesystemOpts = {
   name?: string;
   keepMetadata?: string;
@@ -47,9 +34,30 @@ type FsaFilesystemOpts = {
   create?: string; // create partition if not present
 };
 
+// Result of a search. If it fails, `index` is the position of the separator after
+// the component that failed, or -1 if it was the last one. `path` is the path of
+// the last component that was found or failed.
+type SearchResult = {
+  err: number;
+  index: number;
+  path: string;
+  // Undefined if the component does not exist
+  filetype?: number;
+};
+
+const MAX_CACHED_HANDLES = 1000;
+// Entries of deleted objects are removed when there are more files than this
+const MAX_FILES = 1000;
+
 export class FsaFilesystem implements Filesystem {
   private rootHandle: FileSystemDirectoryHandle;
-  private keepMetadata: boolean;
+  // Undefined if the filesystem does not keep metadata
+  private metadata: MetadataCache | undefined;
+  private directories = new Map<string, Promise<FileSystemDirectoryHandle>>();
+  // Files that descriptors use
+  private files = new Map<string, WeakRef<FsaFile>>();
+  // Size and time of files that were read from the disk
+  private infos = new Map<string, { size: number; modified: number }>();
   // Data of fifos is only in memory. On disk, each of them is an empty file and
   // there is a list of their metadata paths.
   private fifos: Record<string, vfs.Fifo> = {};
@@ -64,70 +72,228 @@ export class FsaFilesystem implements Filesystem {
     return { total: quota, free: Math.max(0, quota - usage) };
   }
 
-  private getRootHandle(): FileSystemDirectoryHandle {
-    return this.rootHandle;
+  private metadataPath(path: string): string {
+    return this.metadata.label + path;
   }
 
-  /**
-   * Returns a handle using relative or absolute path
-   *
-   * @param path - path that is absolute or relative to the given handle
-   * @param isDir - tells if the demanded path corresponds to a file or a directory
-   * @param start_handle - handle from which to start searching if the given path is relative
-   *
-   * @returns an object holding three values:
-   * index - index of the last processed path separator, if the search failed this separator is the one after the component that failed, however if the search succeeded it is equal to -1
-   * err - wasi error code
-   * handle - a demanded handle, if the search failed this field holds the last succesfully found handle
-   */
-  private async getHandle(
-    path: string,
-    isDir: boolean,
-    start_handle: FileSystemDirectoryHandle
-  ): Promise<{ index: number; err: number; handle: FileSystemHandle }> {
-    let stop,
-      start,
-      __isDir = true;
-    let handle =
-      start_handle === undefined ? this.getRootHandle() : start_handle;
-    try {
-      if (path.startsWith("/")) {
-        start = 1;
-      } else {
-        start = 0;
-      }
-      for (
-        stop = path.indexOf("/", start);
-        stop != -1;
-        stop = path.indexOf("/", start)
-      ) {
-        handle = await handle.getDirectoryHandle(path.slice(start, stop));
-        start = stop + 1;
-      }
-      let __handle;
-      __isDir = isDir;
-      let component = path.slice(start);
-      if (component === "") {
-        __handle = handle;
-      } else if (isDir) {
-        __handle = await handle.getDirectoryHandle(component);
-      } else {
-        __handle = await handle.getFileHandle(component);
-      }
-      return {
-        handle: __handle,
-        err: constants.WASI_ESUCCESS,
-        index: -1,
-      };
-    } catch (e) {
-      let err;
-      try {
-        err = mapErr(e as DOMException, __isDir);
-      } catch {
-        err = constants.WASI_EINVAL;
-      }
-      return { index: stop, err, handle };
+  private getStat(path: string): Promise<StoredFilestat | undefined> {
+    return this.metadata.get(this.metadataPath(path));
+  }
+
+  private setStat(path: string, stat: StoredFilestat | undefined) {
+    this.metadata?.set(this.metadataPath(path), stat);
+  }
+
+  // The path is absolute or relative to the descriptor. The result does not have
+  // empty components and the root directory is an empty string.
+  private localPath(desc: Descriptor | undefined, path: string): string {
+    const start = desc instanceof FsaDirectoryDescriptor ? desc.node.path : "";
+    const components = path.split("/").filter((component) => component !== "");
+    return [start, ...components].join("/");
+  }
+
+  private async directoryHandle(path: string): Promise<FileSystemDirectoryHandle> {
+    if (path === "") return this.rootHandle;
+    // Local directories can change at any time
+    if (this.metadata === undefined) return this.findDirectory(path);
+
+    let handle = this.directories.get(path);
+    if (handle === undefined) {
+      handle = this.findDirectory(path);
+      if (this.directories.size >= MAX_CACHED_HANDLES) this.directories.clear();
+      this.directories.set(path, handle);
+      handle.catch(() => this.directories.delete(path));
     }
+    return handle;
+  }
+
+  private async findDirectory(path: string): Promise<FileSystemDirectoryHandle> {
+    const parent = await this.directoryHandle(path.slice(0, path.lastIndexOf("/")));
+    return parent.getDirectoryHandle(basename(path));
+  }
+
+  private async fileHandle(
+    path: string,
+    options?: { create: boolean }
+  ): Promise<FileSystemFileHandle> {
+    const parent = await this.directoryHandle(path.slice(0, path.lastIndexOf("/")));
+    return parent.getFileHandle(basename(path), options);
+  }
+
+  // Find the type of one component, its parent has to exist
+  private async findType(path: string): Promise<{ err: number; filetype?: number }> {
+    if (path === "")
+      return { err: constants.WASI_ESUCCESS, filetype: constants.WASI_FILETYPE_DIRECTORY };
+
+    if (this.metadata !== undefined) {
+      const stat = await this.getStat(path);
+      return stat === undefined
+        ? { err: constants.WASI_ENOENT }
+        : { err: constants.WASI_ESUCCESS, filetype: stat.filetype };
+    }
+
+    try {
+      await this.directoryHandle(path);
+      return { err: constants.WASI_ESUCCESS, filetype: constants.WASI_FILETYPE_DIRECTORY };
+    } catch (e) {
+      const err = this.getError(e, true);
+      return err === constants.WASI_ENOTDIR
+        ? { err: constants.WASI_ESUCCESS, filetype: constants.WASI_FILETYPE_REGULAR_FILE }
+        : { err };
+    }
+  }
+
+  private getError(e: unknown, isDir: boolean): number {
+    return e instanceof DOMException ? mapErr(e, isDir) : constants.WASI_EINVAL;
+  }
+
+  private async find(path: string): Promise<SearchResult> {
+    // Usually the whole path exists
+    if (this.metadata !== undefined) {
+      const { err, filetype } = await this.findType(path);
+      if (err === constants.WASI_ESUCCESS) return { err, index: -1, path, filetype };
+    }
+
+    for (let index = path.indexOf("/", 1); index !== -1; index = path.indexOf("/", index + 1)) {
+      const parent = path.slice(0, index);
+      const { err, filetype } = await this.findType(parent);
+      if (err !== constants.WASI_ESUCCESS) return { err, index, path: parent };
+      if (filetype !== constants.WASI_FILETYPE_DIRECTORY)
+        return { err: constants.WASI_ENOTDIR, index, path: parent, filetype };
+    }
+    return { ...(await this.findType(path)), index: -1, path };
+  }
+
+  // Check that a new entry can be created in a directory
+  private async checkNew(path: string): Promise<number> {
+    const { err } = await this.find(path);
+    if (err === constants.WASI_ESUCCESS) return constants.WASI_EEXIST;
+    if (err !== constants.WASI_ENOENT) return err;
+    const parent = await this.find(path.slice(0, path.lastIndexOf("/")));
+    return parent.err;
+  }
+
+  private liveFile(path: string): FsaFile | undefined {
+    return this.files.get(path)?.deref();
+  }
+
+  private getFile(path: string): FsaFile {
+    let file = this.liveFile(path);
+    if (file === undefined) {
+      file = this.createFile(path);
+      if (this.files.size > MAX_FILES)
+        this.files.forEach((ref, key) => {
+          if (ref.deref() === undefined) this.files.delete(key);
+        });
+      this.files.set(path, new WeakRef(file));
+    }
+    return file;
+  }
+
+  // The browser can stop a page in the background without a warning
+  private saveInBackground() {
+    if (typeof document === "undefined") return;
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden")
+        this.files.forEach((ref) => ref.deref()?.flush().catch(() => {}));
+    });
+  }
+
+  private createFile(path: string): FsaFile {
+    return new FsaFile(
+      path,
+      (current) => this.fileHandle(current),
+      ({ path: current, size, modified }, isSaved) => {
+        this.infos.set(current, { size, modified });
+        if (isSaved) this.metadata?.announceWrite(this.metadataPath(current));
+      }
+    );
+  }
+
+  private async getInfo(path: string): Promise<{ size: number; modified: number }> {
+    const file = this.liveFile(path);
+    if (file === undefined && this.metadata !== undefined && this.infos.has(path))
+      return this.infos.get(path);
+    const { size, modified } = await this.loadFile(file ?? this.createFile(path));
+    return { size, modified };
+  }
+
+  private async loadFile(file: FsaFile): Promise<FsaFile> {
+    await file.load();
+    return file;
+  }
+
+  // Another page has changed the file
+  private forget(metadataPath: string) {
+    const path = metadataPath.slice(this.metadata.label.length);
+    this.infos.delete(path);
+    this.directories.delete(path);
+    this.liveFile(path)?.reload();
+  }
+
+  // The old file with this path does not exist anymore
+  private async forgetFile(path: string) {
+    await this.liveFile(path)?.detach(
+      this.metadata && (await this.getStat(path))
+    );
+    this.files.delete(path);
+    this.infos.delete(path);
+  }
+
+  private getNode(
+    path: string,
+    getFile: () => FsaFile | undefined = () => undefined
+  ): FsaNode {
+    if (this.metadata === undefined) return { path };
+    return {
+      path,
+      getStat: async () => {
+        const file = getFile();
+        return file?.isDeleted ? file.stat : this.getStat(file?.path ?? path);
+      },
+      setStat: (stat) => {
+        const file = getFile();
+        if (file?.isDeleted) file.stat = stat;
+        else this.setStat(file?.path ?? path, stat);
+      },
+    };
+  }
+
+  private async list(path: string): Promise<[string, Filestat][]> {
+    if (this.metadata !== undefined) {
+      const names = this.metadata.list(this.metadataPath(path));
+      const stats = await Promise.all(names.map((name) => this.getStat(`${path}/${name}`)));
+      return names.map((name, i) => [name, stats[i]]);
+    }
+
+    const result: [string, Filestat][] = [];
+    const directory = await this.directoryHandle(path);
+    // Caused by invalid types, can be fixed by using @types/wicg-file-system-access
+    // @ts-ignore
+    for await (const [name, handle] of directory.entries())
+      if (!name.endsWith(".crswap"))
+        result.push([
+          name,
+          handle.kind === "directory"
+            ? FsaDirectoryDescriptor.defaultFilestat
+            : FsaFileDescriptor.defaultFilestat,
+        ]);
+    return result;
+  }
+
+  private createStat(filetype: number, size: number, target?: string): StoredFilestat {
+    const now = msToNs(Date.now());
+    const stat = {
+      dev: 1n,
+      ino: getInodeRandom(),
+      filetype,
+      nlink: 1n,
+      size: BigInt(size),
+      mtim: now,
+      atim: now,
+      ctim: now,
+    };
+    return target === undefined ? stat : { ...stat, target };
   }
 
   async unlinkat(
@@ -135,106 +301,48 @@ export class FsaFilesystem implements Filesystem {
     path: string,
     is_dir: boolean
   ): Promise<number> {
-    let start_handle = undefined;
-    if (desc !== undefined) {
-      if (desc instanceof FsaDirectoryDescriptor) {
-        start_handle = desc.handle;
-      } else {
-        return constants.WASI_EINVAL;
-      }
-    }
-    let { err, handle } = await this.getHandle(
-      dirname(path),
-      true,
-      start_handle
-    );
-    if (err !== constants.WASI_ESUCCESS) {
-      return err;
-    }
-    let name = basename(path);
+    if (desc !== undefined && !(desc instanceof FsaDirectoryDescriptor))
+      return constants.WASI_EINVAL;
+
+    const local = this.localPath(desc, path);
+    const { err, filetype } = await this.find(local);
+    if (err !== constants.WASI_ESUCCESS) return err;
+    const isDirectory = filetype === constants.WASI_FILETYPE_DIRECTORY;
+    if (is_dir !== isDirectory)
+      return is_dir ? constants.WASI_ENOTDIR : constants.WASI_EISDIR;
+
     try {
-      // check if deleted entry matches given type
-      // TODO: does leaving it unchecked make sense?
-      let __err = (
-        await this.getHandle(name, is_dir, handle as FileSystemDirectoryHandle)
-      ).err;
-      if (__err !== constants.WASI_ESUCCESS) {
-        return __err;
-      }
-      (handle as FileSystemDirectoryHandle).removeEntry(name, {
-        recursive: false,
-      });
-      const metadataPath = `${await initMetadataPath(handle)}/${name}`;
-      await delStoredData(metadataPath);
-      if (this.fifos[metadataPath] !== undefined) {
-        delete this.fifos[metadataPath];
-        await this.storeFifos();
-      }
-      return constants.WASI_ESUCCESS;
+      const parent = await this.directoryHandle(local.slice(0, local.lastIndexOf("/")));
+      if (!is_dir) await this.forgetFile(local);
+      await parent.removeEntry(basename(local), { recursive: false });
     } catch (e) {
-      let __err = constants.WASI_EINVAL;
-      if (e instanceof DOMException) {
-        __err = mapErr(e, true);
-      }
-      return __err;
+      return this.getError(e, true);
     }
+
+    this.directories.delete(local);
+    this.setStat(local, undefined);
+    if (this.fifos[local] !== undefined) {
+      delete this.fifos[local];
+      await this.storeFifos();
+    }
+    return constants.WASI_ESUCCESS;
   }
 
   async mkdirat(desc: Descriptor | undefined, path: string): Promise<number> {
-    let start_handle = undefined;
-    if (desc !== undefined) {
-      if (desc instanceof FsaDirectoryDescriptor) {
-        start_handle = desc.handle;
-      } else {
-        return constants.WASI_ENOTDIR;
-      }
-    }
-    let { err, handle } = await this.getHandle(
-      dirname(path),
-      true,
-      start_handle
-    );
-    if (err !== constants.WASI_ESUCCESS) {
-      return err;
-    }
-    let name = basename(path);
-    ({ err } = await this.getHandle(
-      name,
-      true,
-      handle as FileSystemDirectoryHandle
-    ));
-    if (err === constants.WASI_ESUCCESS || err === constants.WASI_ENOTDIR) {
-      return constants.WASI_EEXIST;
-    }
-    if (err !== constants.WASI_ENOENT) {
-      return err;
-    }
+    if (desc !== undefined && !(desc instanceof FsaDirectoryDescriptor))
+      return constants.WASI_ENOTDIR;
+
+    const local = this.localPath(desc, path);
+    const err = await this.checkNew(local);
+    if (err !== constants.WASI_ESUCCESS) return err;
     try {
-      handle = await (handle as FileSystemDirectoryHandle).getDirectoryHandle(
-        name,
-        {
-          create: true,
-        }
-      );
+      const parent = await this.directoryHandle(local.slice(0, local.lastIndexOf("/")));
+      const handle = await parent.getDirectoryHandle(basename(local), { create: true });
+      this.directories.set(local, Promise.resolve(handle));
     } catch (e) {
-      if (e instanceof DOMException) {
-        const __err = mapErr(e, true);
-        if (__err !== constants.WASI_ESUCCESS) return __err;
-      }
+      return this.getError(e, true);
     }
-    if (this.keepMetadata) {
-      const now = msToNs(Date.now());
-      await setStoredData(await initMetadataPath(handle), {
-        dev: 1n,
-        ino: getInodeRandom(),
-        filetype: constants.WASI_FILETYPE_DIRECTORY,
-        nlink: 1n,
-        size: 4096n,
-        mtim: now,
-        atim: now,
-        ctim: now,
-      });
-    }
+    this.setStat(local, this.createStat(constants.WASI_FILETYPE_DIRECTORY, 4096));
     return constants.WASI_ESUCCESS;
   }
 
@@ -243,92 +351,40 @@ export class FsaFilesystem implements Filesystem {
     desc: Descriptor | undefined,
     linkpath: string
   ): Promise<number> {
-    let start_handle;
-    if (desc !== undefined) {
-      if (desc instanceof FsaDirectoryDescriptor) {
-        start_handle = desc.handle;
-      } else {
-        return constants.WASI_EINVAL;
-      }
-    }
-    let { err, handle } = await this.getHandle(
-      dirname(linkpath),
-      true,
-      start_handle
-    );
-    if (err !== constants.WASI_ESUCCESS) {
-      return err;
-    }
-    let name = basename(linkpath);
-    ({ err } = await this.getHandle(
-      name,
-      false,
-      handle as FileSystemDirectoryHandle
-    ));
-    if (err === constants.WASI_ESUCCESS || err === constants.WASI_EISDIR) {
-      return constants.WASI_EEXIST;
-    }
-    if (err !== constants.WASI_ENOENT) {
-      return err;
-    }
-    let symlink = await (handle as FileSystemDirectoryHandle).getFileHandle(
-      name,
-      {
-        create: true,
-      }
-    );
-    // Caused by invalid types, can be fixed by using @types/wicg-file-system-access
-    // @ts-ignore
-    let symlink_writable = await symlink.createWritable();
-    await symlink_writable.write(target);
-    await symlink_writable.close();
+    if (desc !== undefined && !(desc instanceof FsaDirectoryDescriptor))
+      return constants.WASI_EINVAL;
 
-    if (this.keepMetadata) {
-      // TODO: fill dummy data with something meaningful
-      await setStoredData(await initMetadataPath(symlink), {
-        dev: 1n,
-        ino: getInodeRandom(),
-        filetype: constants.WASI_FILETYPE_SYMBOLIC_LINK,
-        nlink: 1n,
-        size: BigInt(target.length),
-        mtim: 0n,
-        atim: 0n,
-        ctim: 0n,
-      });
+    const local = this.localPath(desc, linkpath);
+    const err = await this.checkNew(local);
+    if (err !== constants.WASI_ESUCCESS) return err;
+    try {
+      const symlink = await this.fileHandle(local, { create: true });
+      // Caused by invalid types, can be fixed by using @types/wicg-file-system-access
+      // @ts-ignore
+      const writer = await symlink.createWritable();
+      await writer.write(target);
+      await writer.close();
+    } catch (e) {
+      return this.getError(e, false);
     }
+    this.setStat(
+      local,
+      this.createStat(constants.WASI_FILETYPE_SYMBOLIC_LINK, target.length, target)
+    );
     return constants.WASI_ESUCCESS;
   }
 
   async getFilestat(
     path: string
   ): Promise<{ err: number; filestat: Filestat }> {
-    if (this.keepMetadata) {
-      const metadataPath = this.getRootHandle().name + path;
-      const filestat = await getStoredData(metadataPath);
-      return {
-        filestat,
-        err: filestat ? constants.WASI_ESUCCESS : constants.WASI_ENOENT,
-      };
-    } else {
-      const { err } = await this.getHandle(path, true, undefined);
-      switch (err) {
-        case constants.WASI_ENOTDIR:
-          return {
-            err: constants.WASI_ESUCCESS,
-            filestat: FsaDirectoryDescriptor.defaultFilestat,
-          };
-        case constants.WASI_ESUCCESS:
-          return {
-            err: constants.WASI_ESUCCESS,
-            filestat: FsaFileDescriptor.defaultFilestat,
-          };
-        default:
-          return {
-            err,
-            filestat: undefined,
-          };
-      }
-    }
+    const { err, filetype, path: local } = await this.find(this.localPath(undefined, path));
+    if (err !== constants.WASI_ESUCCESS) return { err, filestat: undefined };
+    if (this.metadata !== undefined) return { err, filestat: await this.getStat(local) };
+    const { defaultFilestat } =
+      filetype === constants.WASI_FILETYPE_DIRECTORY
+        ? FsaDirectoryDescriptor
+        : FsaFileDescriptor;
+    return { err, filestat: defaultFilestat };
   }
 
   async open(
@@ -340,256 +396,152 @@ export class FsaFilesystem implements Filesystem {
     fdflags: Fdflags,
     _workerId: number
   ): Promise<{ err: number; index: number; desc: Descriptor }> {
-    const fifo = this.fifos[this.getRootHandle().name + path];
+    const local = this.localPath(undefined, path);
+    const fifo = this.fifos[local];
     if (fifo !== undefined)
       return openNamedFifo(
         fifo, oflags, fs_rights_base, fs_rights_inheriting, fdflags
       );
 
-    let result = await this.getHandle(path, true, undefined);
-    let err = result.err,
-      index = result.index,
-      desc = undefined;
-    switch (err) {
-      // The search was succesfull and a directory was found
-      case constants.WASI_ESUCCESS: {
-        if (oflags & constants.WASI_O_CREAT) {
-          if (oflags & constants.WASI_O_EXCL) {
-            err = constants.WASI_EEXIST;
-          } else {
-            err = constants.WASI_EISDIR;
-          }
-        } else {
-          err = result.err;
-        }
-        index = result.index;
-        desc = new FsaDirectoryDescriptor(
-          result.handle as FileSystemDirectoryHandle,
-          fdflags,
-          fs_rights_base,
-          fs_rights_inheriting,
-          this.keepMetadata
-        );
-        break;
+    const { path: found, ...result } = await this.find(local);
+    let { err, index, filetype } = result;
+
+    if (err === constants.WASI_ENOENT && index === -1 && oflags & constants.WASI_O_CREAT) {
+      try {
+        await this.fileHandle(local, { create: true });
+      } catch (e) {
+        return { err: this.getError(e, false), index, desc: undefined };
       }
-      case constants.WASI_ENOTDIR: {
-        if (index === -1) {
-          // the last component of the path caused an ENOTDIR error
-          if (
-            oflags & constants.WASI_O_DIRECTORY &&
-            !(dirflags & constants.WASI_LOOKUPFLAGS_SYMLINK_FOLLOW)
-          ) {
-            // directory was demanded and symlink follow is disabled - no point in further search
-            break;
-          }
-          const __result = await this.getHandle(
-            basename(path),
-            false,
-            result.handle as FileSystemDirectoryHandle
-          );
-          if (__result.err === constants.WASI_ESUCCESS) {
-            if (
-              oflags & constants.WASI_O_CREAT &&
-              oflags & constants.WASI_O_EXCL
-            ) {
-              // The requested file already exists, while CREAT and EXCL are requested
-              // TODO: this check should rather be a part of top level fs
-              err = constants.WASI_EEXIST;
-            } else if (!(oflags & constants.WASI_O_DIRECTORY)) {
-              // Indicate that the demanded path might be a symlink
-              // It is up to the top level fs to find out if the file is a symlink
-              // If user demanded a directory and a regular file was found, the search continues
-              // as that file might be a symlink that can be resolved to a directory
-              err = __result.err;
-            }
-            desc = new FsaFileDescriptor(
-              __result.handle as FileSystemFileHandle,
-              fdflags,
-              fs_rights_base,
-              fs_rights_inheriting,
-              this.keepMetadata
-            );
-          }
-          break;
-        } else {
-          // If some component in the middle of the path is not a directory, it might be
-          // a symlink, return a descriptor to it
-          const __result = await this.getHandle(
-            basename(path.slice(0, index)),
-            false,
-            result.handle as FileSystemDirectoryHandle
-          );
-          if (__result.err === constants.WASI_ESUCCESS) {
-            desc = new FsaFileDescriptor(
-              __result.handle as FileSystemFileHandle,
-              fdflags,
-              fs_rights_base,
-              fs_rights_inheriting,
-              this.keepMetadata
-            );
-          }
-          break;
-        }
+      filetype = constants.WASI_FILETYPE_REGULAR_FILE;
+      this.setStat(local, this.createStat(filetype, 0));
+      err = constants.WASI_ESUCCESS;
+    } else if (filetype === undefined) {
+      return { err, index, desc: undefined };
+    } else if (filetype === constants.WASI_FILETYPE_DIRECTORY) {
+      if (oflags & constants.WASI_O_CREAT)
+        err = oflags & constants.WASI_O_EXCL ? constants.WASI_EEXIST : constants.WASI_EISDIR;
+      const desc = new FsaDirectoryDescriptor(
+        this.getNode(found),
+        () => this.list(found),
+        fdflags,
+        fs_rights_base,
+        fs_rights_inheriting
+      );
+      return { err, index, desc };
+    } else if (index === -1) {
+      if (oflags & constants.WASI_O_DIRECTORY) {
+        err = constants.WASI_ENOTDIR;
+        // A symbolic link that has to be followed can lead to a directory
+        if (!(dirflags & constants.WASI_LOOKUPFLAGS_SYMLINK_FOLLOW))
+          return { err, index, desc: undefined };
       }
-      case constants.WASI_ENOENT: {
-        // the last path component is the only one to fail
-        // if O_CREAT is set, create the file
-        if (oflags & constants.WASI_O_CREAT && index === -1) {
-          try {
-            const handle = await (
-              result.handle as FileSystemDirectoryHandle
-            ).getFileHandle(basename(path), {
-              create: true,
-            });
-            err = constants.WASI_ESUCCESS;
-            desc = new FsaFileDescriptor(
-              handle,
-              fdflags,
-              fs_rights_base,
-              fs_rights_inheriting,
-              this.keepMetadata
-            );
-            if (this.keepMetadata) {
-              desc.metadataPath = await initMetadataPath(handle);
-              await setStoredData(desc.metadataPath, {
-                dev: 1n,
-                ino: getInodeRandom(),
-                filetype: constants.WASI_FILETYPE_REGULAR_FILE,
-                nlink: 1n,
-                size: 0n,
-                mtim: 0n,
-                atim: 0n,
-                ctim: 0n,
-              });
-            }
-          } catch (e) {
-            if (e instanceof DOMException) {
-              err = mapErr(e, false);
-            } else {
-              err = constants.WASI_EINVAL;
-            }
-          }
-        }
-        break;
-      }
+      if (oflags & constants.WASI_O_CREAT && oflags & constants.WASI_O_EXCL)
+        err = constants.WASI_EEXIST;
     }
 
+    // If a component in the middle of the path is not a directory, it can be a
+    // symbolic link. The descriptor is needed to read it.
+    const desc: FsaFileDescriptor = new FsaFileDescriptor(
+      this.getNode(found, () => desc.openFile),
+      () => this.getInfo(found),
+      () => this.getFile(found),
+      filetype,
+      fdflags,
+      fs_rights_base,
+      fs_rights_inheriting
+    );
     return { err, index, desc };
   }
 
+  private async moveFile(
+    source: string,
+    directory: FileSystemDirectoryHandle,
+    target: string
+  ): Promise<void> {
+    const handle = await this.fileHandle(source);
+    // Browsers support this only for some filesystems and targets
+    if ("move" in handle) {
+      try {
+        await (handle as any).move(directory, basename(target));
+        return;
+      } catch (_) {
+        // Copy the file
+      }
+    }
+    const data = await (await handle.getFile()).arrayBuffer();
+    const copy = await directory.getFileHandle(basename(target), { create: true });
+    // @ts-ignore
+    const writer = await copy.createWritable();
+    await writer.write(data);
+    await writer.close();
+    const parent = await this.directoryHandle(source.slice(0, source.lastIndexOf("/")));
+    await parent.removeEntry(basename(source));
+  }
+
+  // Directories can not be renamed, because the browser does not support it.
+  // Programs handle EXDEV by copying the files and removing the old ones.
   async renameat(
     oldDesc: Descriptor | undefined,
     oldPath: string,
     newDesc: Descriptor | undefined,
     newPath: string
   ): Promise<number> {
-    // Filesystem Access API doesn't support renaming entries at this point
-    // This feature is now under development, the progress can be tracked here
-    // https://chromestatus.com/feature/5640802622504960
-    // Once it is stabilized, this implementation should use it
-    // EXDEV indicates that user attempted to move files between mount points
-    // most userspace apps will handle it by copying source and then removing it
-    // Since clang uses path_rename and doesn't implement a fallback, a simple,
-    // temporary solution is kept that is able to move a regular file by copying
-    // TODO: remove this once fsapi implements renaming or use vfs temporary mount
-    // in clang wrapper to avoid moving on fsa filesystem
-    const BUFSIZE = 2048;
-    let oldStartHandle = undefined;
-    if (oldDesc !== undefined) {
-      if (oldDesc instanceof FsaDirectoryDescriptor) {
-        oldStartHandle = oldDesc.handle;
-      } else {
+    for (const desc of [oldDesc, newDesc])
+      if (desc !== undefined && !(desc instanceof FsaDirectoryDescriptor))
         return constants.WASI_EINVAL;
-      }
+
+    const source = this.localPath(oldDesc, oldPath);
+    const target = this.localPath(newDesc, newPath);
+    const { err, filetype } = await this.find(source);
+    if (err !== constants.WASI_ESUCCESS) return err;
+    if (filetype === constants.WASI_FILETYPE_DIRECTORY) return constants.WASI_EXDEV;
+    if (source === target) return constants.WASI_ESUCCESS;
+
+    const found = await this.find(target);
+    if (found.filetype === constants.WASI_FILETYPE_DIRECTORY) return constants.WASI_EISDIR;
+    if (found.err !== constants.WASI_ESUCCESS && found.err !== constants.WASI_ENOENT)
+      return found.err;
+
+    const file = this.liveFile(source);
+    let before: { size: number; modified: number };
+    let after: typeof before;
+    try {
+      const directory = await this.directoryHandle(target.slice(0, target.lastIndexOf("/")));
+      await file?.flush();
+      before = await this.getInfo(source);
+      await this.forgetFile(target);
+      const move = () => this.moveFile(source, directory, target);
+      await (file === undefined ? move() : file.relocate(target, move));
+
+      this.files.delete(source);
+      this.infos.delete(source);
+      if (file !== undefined) this.files.set(target, new WeakRef(file));
+      after = await this.getInfo(target);
+    } catch (e) {
+      return this.getError(e, false);
     }
 
-    let newStartHandle = undefined;
-    if (newDesc !== undefined) {
-      if (newDesc instanceof FsaDirectoryDescriptor) {
-        newStartHandle = newDesc.handle;
-      } else {
-        return constants.WASI_EINVAL;
-      }
+    if (this.metadata !== undefined) {
+      let stat = await this.getStat(source);
+      // Moving can change the time that the browser keeps
+      if (stat.modified !== before.modified) stat = { ...stat, mtim: msToNs(before.modified) };
+      this.setStat(target, { ...stat, modified: after.modified });
+      this.setStat(source, undefined);
     }
-
-    const { handle: srcHandle, err: errSrc } = await this.getHandle(
-      oldPath,
-      false,
-      oldStartHandle
-    );
-    if (errSrc === constants.WASI_EISDIR) return constants.WASI_EXDEV;
-    else if (errSrc !== constants.WASI_ESUCCESS) return errSrc;
-
-    // Creating descriptors this way is dangerous and error-prone, this is just
-    // a temporary workaround
-    const srcDesc = new FsaFileDescriptor(
-      srcHandle as FileSystemFileHandle,
-      0,
-      constants.WASI_RIGHTS_ALL,
-      constants.WASI_RIGHTS_ALL,
-      this.keepMetadata
-    );
-    await initializeFsaDesc(srcDesc);
-
-    const srcFilestat = await srcDesc.getFilestat();
-    if (srcFilestat.err !== constants.WASI_ESUCCESS) return srcFilestat.err;
-
-    if (srcFilestat.filestat.filetype === constants.WASI_FILETYPE_SYMBOLIC_LINK)
-      return constants.WASI_EXDEV;
-
-    const { handle: __destHandle, err: __errDest } = await this.getHandle(
-      dirname(newPath),
-      true,
-      newStartHandle
-    );
-    if (__errDest !== constants.WASI_ESUCCESS) return __errDest;
-
-    const destHandle = await (
-      __destHandle as FileSystemDirectoryHandle
-    ).getFileHandle(basename(newPath), { create: true });
-    const destDesc = new FsaFileDescriptor(
-      destHandle as FileSystemFileHandle,
-      0,
-      constants.WASI_RIGHTS_ALL,
-      constants.WASI_RIGHTS_ALL,
-      this.keepMetadata
-    );
-    await initializeFsaDesc(destDesc);
-
-    const fifo = this.fifos[srcDesc.metadataPath];
-    if (fifo !== undefined || this.fifos[destDesc.metadataPath] !== undefined) {
-      if (destDesc.metadataPath === srcDesc.metadataPath)
-        return constants.WASI_ESUCCESS;
-      if (fifo === undefined) delete this.fifos[destDesc.metadataPath];
-      else this.fifos[destDesc.metadataPath] = fifo;
+    if (this.fifos[source] !== undefined || this.fifos[target] !== undefined) {
+      if (this.fifos[source] === undefined) delete this.fifos[target];
+      else this.fifos[target] = this.fifos[source];
+      delete this.fifos[source];
       await this.storeFifos();
     }
-
-    while (true) {
-      const { err, buffer } = await srcDesc.read(BUFSIZE);
-      if (err !== constants.WASI_ESUCCESS) return err;
-      if (buffer.byteLength === 0) break;
-
-      const write = await destDesc.write(buffer);
-      if (write.err !== constants.WASI_ESUCCESS) return write.err;
-    }
-
-    await srcDesc.close();
-    await destDesc.close();
-
-    if (this.keepMetadata) {
-      await setStoredData(destDesc.metadataPath, srcFilestat.filestat);
-    }
-
-    await this.unlinkat(oldDesc, oldPath, false);
-
     return constants.WASI_ESUCCESS;
   }
 
   async initialize(opts: Record<string, string>): Promise<number> {
+    this.saveInBackground();
     const __opts = opts as FsaFilesystemOpts;
 
-    this.keepMetadata = __opts.keepMetadata === undefined ?
+    const keepMetadata = __opts.keepMetadata === undefined ?
       false : stringToBool(__opts.keepMetadata);
     const create = __opts.create === undefined ?
       false : stringToBool(__opts.create);
@@ -600,7 +552,7 @@ export class FsaFilesystem implements Filesystem {
       // Metadata is not yet supported for local directories
       // name and prompt options cannot be used together
       // create makes no sense with prompt
-      if (this.keepMetadata || __opts.name !== undefined || create)
+      if (keepMetadata || __opts.name !== undefined || create)
         return constants.WASI_EINVAL;
 
       const { err, handle } = await getHostDirectoryHandle();
@@ -611,19 +563,19 @@ export class FsaFilesystem implements Filesystem {
     } else if (__opts.name !== undefined) {
       this.rootHandle = await getTopLevelHandle(__opts.name, create);
 
-      if (this.keepMetadata && (await getStoredData(__opts.name)) === undefined) {
-        await setStoredData(
-          __opts.name,
-          FsaDirectoryDescriptor.defaultFilestat
-        );
+      if (keepMetadata) {
+        this.metadata = new MetadataCache(__opts.name, (path) => this.forget(path));
+        await this.metadata.load();
+        if ((await this.getStat("")) === undefined)
+          this.setStat("", FsaDirectoryDescriptor.defaultFilestat);
       }
     } else {
       return constants.WASI_EINVAL;
     }
 
-    if (this.keepMetadata) {
+    if (keepMetadata) {
       const paths = await getStoredData(this.fifosKey());
-      if (Array.isArray(paths)) paths.forEach((path) => this.addFifo(path));
+      if (Array.isArray(paths)) paths.forEach((path) => this.addFifo(path.slice(this.metadata.label.length)));
     }
 
     return constants.WASI_ESUCCESS;
@@ -631,14 +583,17 @@ export class FsaFilesystem implements Filesystem {
 
   // It must not start with the name of the filesystem, like metadata paths do
   private fifosKey(): string {
-    return `fifos:${this.getRootHandle().name}`;
+    return `fifos:${this.metadata.label}`;
   }
 
   private async storeFifos(): Promise<void> {
-    await setStoredData(this.fifosKey(), Object.keys(this.fifos));
+    await setStoredData(
+      this.fifosKey(),
+      Object.keys(this.fifos).map((path) => this.metadataPath(path))
+    );
   }
 
-  private addFifo(metadataPath: string) {
+  private addFifo(path: string) {
     const fifo = new vfs.Fifo({
       ino: Number(getInodeRandom()),
       mode: vfs.DEFAULT_FILE_PERM,
@@ -646,7 +601,7 @@ export class FsaFilesystem implements Filesystem {
       gid: 0,
     });
     createNamedFifo(fifo);
-    this.fifos[metadataPath] = fifo;
+    this.fifos[path] = fifo;
   }
 
   // Only fifos are supported. They need metadata, because otherwise there is no
@@ -658,65 +613,41 @@ export class FsaFilesystem implements Filesystem {
     _args: Object
   ): Promise<number> {
     if (dev >= 0) return constants.WASI_EINVAL;
-    if (!this.keepMetadata) return constants.WASI_EPERM;
+    if (this.metadata === undefined) return constants.WASI_EPERM;
     if (desc !== undefined && !(desc instanceof FsaDirectoryDescriptor))
       return constants.WASI_EINVAL;
 
-    const parent = await this.getHandle(
-      dirname(path),
-      true,
-      (desc as FsaDirectoryDescriptor)?.handle
-    );
-    if (parent.err !== constants.WASI_ESUCCESS) return parent.err;
-    const directory = parent.handle as FileSystemDirectoryHandle;
-    const name = basename(path);
-
-    const { err } = await this.getHandle(name, false, directory);
-    if (err === constants.WASI_ESUCCESS || err === constants.WASI_EISDIR)
-      return constants.WASI_EEXIST;
-    if (err !== constants.WASI_ENOENT) return err;
-
-    const file = await directory.getFileHandle(name, { create: true });
-    const metadataPath = await initMetadataPath(file);
-    await setStoredData(metadataPath, {
-      dev: 1n,
-      ino: getInodeRandom(),
-      filetype: constants.WASI_FILETYPE_UNKNOWN,
-      nlink: 1n,
-      size: 0n,
-      mtim: 0n,
-      atim: 0n,
-      ctim: 0n,
-    });
-    this.addFifo(metadataPath);
+    const local = this.localPath(desc, path);
+    const err = await this.checkNew(local);
+    if (err !== constants.WASI_ESUCCESS) return err;
+    try {
+      await this.fileHandle(local, { create: true });
+    } catch (e) {
+      return this.getError(e, false);
+    }
+    this.setStat(local, this.createStat(constants.WASI_FILETYPE_UNKNOWN, 0));
+    this.addFifo(local);
     await this.storeFifos();
     return constants.WASI_ESUCCESS;
   }
 
+  // Remove metadata of files that do not exist
   async cleanup(): Promise<void> {
     // TODO: this should be callable using ioctl
-    if (!this.keepMetadata) return;
+    if (this.metadata === undefined) return;
 
-    const label = this.rootHandle.name;
-
-    await Promise.all(
-      (
-        await listStoredKeys()
-      ).map(async (key) => {
-        if (key.startsWith(label)) {
-          const result = await this.open(
-            key.replace(label, ""),
-            0,
-            0,
-            constants.WASI_RIGHTS_ALL,
-            constants.WASI_RIGHTS_ALL,
-            0,
-            0
-          );
-
-          if (result.err === constants.WASI_ENOENT) await delStoredData(key);
+    const clean = async (path: string): Promise<void> => {
+      for (const [name, { filetype }] of await this.list(path)) {
+        const child = `${path}/${name}`;
+        const isDirectory = filetype === constants.WASI_FILETYPE_DIRECTORY;
+        if (isDirectory) await clean(child);
+        try {
+          await (isDirectory ? this.directoryHandle(child) : this.fileHandle(child));
+        } catch (_) {
+          this.setStat(child, undefined);
         }
-      })
-    );
+      }
+    };
+    await clean("");
   }
 }

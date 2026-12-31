@@ -7,463 +7,310 @@ import {
   Filestat,
   Whence,
   Dirent,
-  AbstractDescriptor,
   AbstractFileDescriptor,
   AbstractDirectoryDescriptor,
   getInodeRandom,
 } from "../filesystem.js";
-import { initMetadataPath, mapErr } from "./utils.js";
-import { getStoredData, setStoredData } from "./metadata.js";
+import { mapErr } from "./utils.js";
+import { FsaFile } from "./fsa-file.js";
+import { StoredFilestat } from "./metadata-cache.js";
 import { UserData, EventType, PollEvent } from "../../types.js";
 
+export type FsaNode = {
+  // Path in the filesystem, it starts with a separator
+  path: string;
+  // Undefined if the filesystem does not keep metadata. There is no point in
+  // keeping it for local directories, and the browser does not provide all
+  // fields of filestat, so such files have default values.
+  getStat?: () => Promise<StoredFilestat | undefined>;
+  setStat?: (stat: StoredFilestat) => void;
+};
 
-interface FsaDescriptor extends AbstractDescriptor {
-  handle: FileSystemHandle;
-  metadataPath: string;
-  keepMetadata: boolean;
+function getError(e: unknown): number {
+  return e instanceof DOMException ? mapErr(e, false) : constants.WASI_EINVAL;
 }
 
-// `mtim` is used only if it was set for this version of the file. The browser
-// keeps the time of the last change, `modified` is a copy of it.
-type StoredFilestat = Filestat & { modified?: number };
+const createFilestat = (filetype: number, size: bigint): Filestat => ({
+  dev: 1n,
+  ino: getInodeRandom(),
+  filetype,
+  nlink: 1n,
+  size,
+  atim: 0n,
+  mtim: 0n,
+  ctim: 0n,
+});
 
-function initFsaDesc(
-  desc: FsaDescriptor,
-  fs_flags: Fdflags,
-  fs_rights_base: Rights,
-  fs_rights_inheriting: Rights,
-  // There is no point in keeping metadata of local files mounted
-  // in in the app in the indexedDB as the metadata would have to
-  // be recursively applied and removed each mount/umount. Also,
-  // filesystem access API doesn't provide access to all fields of
-  // Filestat structure so in such cases, just return dummy metadata
-  keepMetadata: boolean
-) {
-  desc.keepMetadata = keepMetadata;
-  if (desc.keepMetadata) {
-    desc.metadataPath = "";
-  }
-  desc.fdstat = {
-    fs_flags,
-    fs_rights_base,
-    fs_rights_inheriting,
-    fs_filetype: undefined,
-  };
-}
-
-export async function initializeFsaDesc(desc: FsaDescriptor): Promise<void> {
-  if (desc.keepMetadata && desc.metadataPath === "")
-    desc.metadataPath = await initMetadataPath(desc.handle);
-}
-
-async function setFilestatTimesFsaDesc(
-  desc: FsaDescriptor,
-  atim: Timestamp,
-  mtim: Timestamp,
-  modified?: number
-): Promise<number> {
-  if (desc.keepMetadata) {
-    let filestat = await getStoredData<StoredFilestat>(desc.metadataPath);
-
-    if (atim !== undefined) filestat.atim = atim;
-    if (mtim !== undefined) {
-      filestat.mtim = mtim;
-      filestat.modified = modified;
-    }
-
-    if (atim !== undefined || mtim !== undefined) {
-      await setStoredData(desc.metadataPath, filestat);
-    }
-  }
-
-  return constants.WASI_ESUCCESS;
-}
-
-export class FsaFileDescriptor
-  extends AbstractFileDescriptor
-  implements FsaDescriptor {
+export class FsaFileDescriptor extends AbstractFileDescriptor {
   // Filesystem access API doesn't support real symlinks so
   // assume that by default every file is a regular file
   static get defaultFilestat(): Filestat {
-    return {
-      dev: 1n,
-      ino: getInodeRandom(),
-      filetype: constants.WASI_FILETYPE_REGULAR_FILE,
-      nlink: 1n,
-      size: 0n,
-      atim: 0n,
-      mtim: 0n,
-      ctim: 0n,
-    };
+    return createFilestat(constants.WASI_FILETYPE_REGULAR_FILE, 0n);
   }
-  metadataPath: string;
-  keepMetadata: boolean;
 
-  private cursor: bigint;
-  // Caused by invalid types, can be fixed by using @types/wicg-file-system-access
-  // @ts-ignore
-  private writer: FileSystemWritableFileStream;
-  private file: File;
+  private cursor: number = 0;
 
   constructor(
-    public handle: FileSystemFileHandle,
+    public node: FsaNode,
+    // Size and time of a file that this descriptor has not opened
+    private getPathInfo: () => Promise<{ size: number; modified: number }>,
+    private getFile: () => FsaFile,
+    fs_filetype: number,
     fs_flags: Fdflags,
     fs_rights_base: Rights,
-    fs_rights_inheriting: Rights,
-    keepMetadata: boolean
+    fs_rights_inheriting: Rights
   ) {
     super();
-    this.cursor = 0n;
-    initFsaDesc(
-      this,
-      fs_flags,
-      fs_rights_base,
-      fs_rights_inheriting,
-      keepMetadata
-    );
-    this.file = undefined;
+    this.fdstat = { fs_flags, fs_rights_base, fs_rights_inheriting, fs_filetype };
+    // Programs can use an open file after it is deleted
+    if (
+      fs_filetype === constants.WASI_FILETYPE_REGULAR_FILE &&
+      (fs_rights_base & (constants.WASI_RIGHT_FD_READ | constants.WASI_RIGHT_FD_WRITE)) !== 0n
+    )
+      this.file;
   }
 
-  override async initialize(path: string): Promise<number> {
-    const err = await super.initialize(path);
-    if (err !== constants.WASI_ESUCCESS) return err;
-
-    await initializeFsaDesc(this);
-
-    const size = BigInt((await this.__getFile()).file?.size);
-    let filetype;
-    if (this.keepMetadata) {
-      const filestat = await getStoredData(this.metadataPath);
-
-      if (filestat == undefined) return constants.WASI_ENOENT;
-
-      filetype = filestat.filetype;
-    } else {
-      filetype = FsaFileDescriptor.defaultFilestat.filetype;
-    }
-
-    this.fdstat.fs_filetype = filetype;
-    if (this.fdstat.fs_flags & constants.WASI_FDFLAG_APPEND) this.cursor = size;
-
-    return constants.WASI_ESUCCESS;
+  private __file: FsaFile | undefined;
+  private get file(): FsaFile {
+    this.__file ??= this.getFile();
+    return this.__file;
   }
 
-  // Caused by invalid types, can be fixed by using @types/wicg-file-system-access
-  // @ts-ignore
-  async getWriter(): Promise<FileSystemWritableFileStream> {
-    if (!this.writer) {
-      // @ts-ignore
-      this.writer = await this.handle.createWritable({
-        keepExistingData: true,
-      });
-    }
-    return this.writer;
+  // Undefined if this descriptor has not opened the file
+  get openFile(): FsaFile | undefined {
+    return this.__file;
   }
 
-  /**
-   * Auxiliary function for getting a file from a handle and handling errors
-   */
-  private async __getFile(): Promise<{ err: number; file: File }> {
-    if (!this.file) {
-      try {
-        const file = await this.handle.getFile();
-        this.file = file;
-        return { err: constants.WASI_ESUCCESS, file };
-      } catch (_) {
-        return { err: constants.WASI_EACCES, file: undefined };
-      }
-    }
-    return { err: constants.WASI_ESUCCESS, file: this.file };
-  }
-
-  async read(len: number): Promise<{ err: number; buffer: ArrayBuffer }> {
-    const { err, file } = await this.__getFile();
-    if (err !== constants.WASI_ESUCCESS) {
-      return { err, buffer: undefined };
-    }
-
-    const end = Number(this.cursor) + len;
-    const buffer = await file
-      .slice(Number(this.cursor), Number(end))
-      .arrayBuffer();
-    this.cursor += BigInt(buffer.byteLength);
-    return {
-      err: constants.WASI_ESUCCESS,
-      buffer,
-    };
-  }
-
-  async read_str(): Promise<{ err: number; content: string }> {
-    const { err, file } = await this.__getFile();
-    if (err !== constants.WASI_ESUCCESS) {
-      return { err, content: undefined };
-    }
-    return { err: constants.WASI_ESUCCESS, content: await file.text() };
+  private async getInfo(): Promise<{ size: number; modified: number }> {
+    if (this.__file === undefined) return this.getPathInfo();
+    await this.__file.load();
+    return this.__file;
   }
 
   async pread(
     len: number,
     pos: bigint
   ): Promise<{ err: number; buffer: ArrayBuffer }> {
-    const { err, file } = await this.__getFile();
-    if (err !== constants.WASI_ESUCCESS) {
-      return { err, buffer: undefined };
+    try {
+      const buffer = await this.file.read(Number(pos), len);
+      return { err: constants.WASI_ESUCCESS, buffer };
+    } catch (_) {
+      return { err: constants.WASI_EACCES, buffer: new ArrayBuffer(0) };
     }
-    const start = Number(pos);
-    return {
-      err: constants.WASI_ESUCCESS,
-      buffer: await file.slice(start, start + len).arrayBuffer(),
-    };
+  }
+
+  async read(len: number): Promise<{ err: number; buffer: ArrayBuffer }> {
+    const result = await this.pread(len, BigInt(this.cursor));
+    this.cursor += result.buffer.byteLength;
+    return result;
+  }
+
+  async arrayBuffer(): Promise<{ err: number; buffer: ArrayBuffer }> {
+    return this.pread(Infinity, 0n);
+  }
+
+  async read_str(): Promise<{ err: number; content: string }> {
+    const stat = await this.node.getStat?.();
+    if (stat?.target !== undefined)
+      return { err: constants.WASI_ESUCCESS, content: stat.target };
+    const { err, buffer } = await this.arrayBuffer();
+    const content = new TextDecoder().decode(buffer);
+    // Older versions did not store the target
+    if (
+      err === constants.WASI_ESUCCESS &&
+      stat?.filetype === constants.WASI_FILETYPE_SYMBOLIC_LINK
+    )
+      this.node.setStat({ ...stat, target: content });
+    return { err, content };
   }
 
   async seek(
     offset: bigint,
     whence: Whence
   ): Promise<{ err: number; offset: bigint }> {
-    const size = BigInt((await this.__getFile()).file?.size);
-    switch (whence) {
-      case constants.WASI_WHENCE_CUR:
-        if (this.cursor + offset < 0n) {
-          return { offset: this.cursor, err: constants.WASI_EINVAL };
-        }
-        this.cursor += offset;
-        break;
-      case constants.WASI_WHENCE_SET:
-        if (offset < 0n) {
-          return { offset: this.cursor, err: constants.WASI_EINVAL };
-        }
-        this.cursor = offset;
-        break;
-      case constants.WASI_WHENCE_END:
-        if (size < -offset) {
-          return { offset: this.cursor, err: constants.WASI_EINVAL };
-        }
-        this.cursor = size + offset;
-        break;
-      default:
-        return { offset: this.cursor, err: constants.WASI_EINVAL };
-    }
-    return { err: constants.WASI_ESUCCESS, offset: this.cursor };
+    let start = 0;
+    if (whence === constants.WASI_WHENCE_CUR) start = this.cursor;
+    else if (whence === constants.WASI_WHENCE_END) start = (await this.getInfo()).size;
+    else if (whence !== constants.WASI_WHENCE_SET)
+      return { offset: BigInt(this.cursor), err: constants.WASI_EINVAL };
+
+    const position = start + Number(offset);
+    if (position < 0) return { offset: BigInt(this.cursor), err: constants.WASI_EINVAL };
+    this.cursor = position;
+    return { err: constants.WASI_ESUCCESS, offset: BigInt(position) };
   }
 
-  async setFilestatTimes(atim: Timestamp, mtim: Timestamp): Promise<number> {
-    // The time is valid until the next change of the contents
-    await this.flush();
-    this.file = undefined;
-    const modified = (await this.__getFile()).file?.lastModified;
-    return setFilestatTimesFsaDesc(this, atim, mtim, modified);
+  private async writeAt(
+    buffer: ArrayBuffer,
+    position?: number
+  ): Promise<{ err: number; written: bigint; end: number }> {
+    try {
+      const end = await this.file.write(buffer, position);
+      return { err: constants.WASI_ESUCCESS, written: BigInt(buffer.byteLength), end };
+    } catch (e) {
+      return { err: getError(e), written: 0n, end: this.cursor };
+    }
   }
 
   async write(buffer: ArrayBuffer): Promise<{ err: number; written: bigint }> {
-    await (
-      await this.getWriter()
-    ).write({
-      type: "write",
-      position: Number(this.cursor),
-      data: buffer,
-    });
-    let written = BigInt(buffer.byteLength);
-    this.cursor += written;
-    return { err: constants.WASI_ESUCCESS, written };
+    const isAppending = (this.fdstat.fs_flags & constants.WASI_FDFLAG_APPEND) !== 0;
+    // The next write can start before this one is done
+    const position = isAppending ? undefined : this.cursor;
+    this.cursor += buffer.byteLength;
+    const { err, written, end } = await this.writeAt(buffer, position);
+    if (isAppending) this.cursor = end;
+    return { err, written };
   }
 
   async pwrite(
     buffer: ArrayBuffer,
     offset: bigint
   ): Promise<{ err: number; written: bigint }> {
-    await (
-      await this.getWriter()
-    ).write({
-      type: "write",
-      position: Number(offset),
-      data: buffer,
-    });
-    let written = BigInt(buffer.byteLength);
-    return { err: constants.WASI_ESUCCESS, written };
+    const { err, written } = await this.writeAt(buffer, Number(offset));
+    return { err, written };
   }
 
   async writableStream(): Promise<{ err: number; stream: WritableStream }> {
-    return { err: constants.WASI_ESUCCESS, stream: await this.getWriter() };
+    const stream = new WritableStream<Uint8Array>({
+      write: async (chunk) => {
+        const { err } = await this.write(chunk.slice().buffer as ArrayBuffer);
+        if (err !== constants.WASI_ESUCCESS) throw new Error(`Write failed: ${err}`);
+      },
+      close: async () => {
+        await this.file.flush();
+      },
+    });
+    return { err: constants.WASI_ESUCCESS, stream };
   }
 
   async truncate(size: bigint): Promise<number> {
     try {
-      await (
-        await this.getWriter()
-      ).write({ type: "truncate", size: Number(size) });
+      await this.file.truncate(Number(size));
+      return constants.WASI_ESUCCESS;
     } catch (e) {
-      if (e instanceof DOMException) {
-        return mapErr(e, false);
-      }
-      return constants.WASI_EINVAL;
-    }
-    await this.flush();
-    // Get the file again next time, this one has the old contents
-    this.file = undefined;
-    return constants.WASI_ESUCCESS;
-  }
-
-  async arrayBuffer(): Promise<{ err: number; buffer: ArrayBuffer }> {
-    let buffer = await (await this.handle.getFile()).arrayBuffer();
-    return { err: constants.WASI_ESUCCESS, buffer };
-  }
-
-  async flush(): Promise<void> {
-    if (this.writer) {
-      const writer = this.writer;
-
-      this.writer = null;
-      // prevent other processes from closing the same descriptor
-      // TODO: is mutex necessary here?
-      try {
-        await writer?.close();
-      } catch (_) { }
+      return getError(e);
     }
   }
-  async close(): Promise<number> {
-    await this.flush();
+
+  close(): Promise<number> {
+    return this.sync();
+  }
+
+  async sync(): Promise<number> {
+    try {
+      await this.__file?.flush();
+      return constants.WASI_ESUCCESS;
+    } catch (e) {
+      return getError(e);
+    }
+  }
+
+  async setFilestatTimes(atim: Timestamp, mtim: Timestamp): Promise<number> {
+    const stat = await this.node.getStat?.();
+    if (stat === undefined) return constants.WASI_ESUCCESS;
+
+    const result = { ...stat };
+    if (atim !== undefined) result.atim = atim;
+    if (mtim !== undefined) {
+      // The time is valid until the next change of the contents
+      if (stat.filetype === constants.WASI_FILETYPE_REGULAR_FILE) await this.file.flush();
+      result.mtim = mtim;
+      result.modified = (await this.getInfo()).modified;
+    }
+    this.node.setStat(result);
     return constants.WASI_ESUCCESS;
   }
 
   async getFilestat(): Promise<{ err: number; filestat: Filestat }> {
-    let filestat: StoredFilestat | undefined = this.keepMetadata
-      ? await getStoredData<StoredFilestat>(this.metadataPath)
+    const stat: StoredFilestat | undefined = this.node.getStat
+      ? await this.node.getStat()
       : FsaFileDescriptor.defaultFilestat;
-
     // TODO: revisit errno choice
-    if (filestat === undefined)
+    if (stat === undefined)
       return { err: constants.WASI_ENOTRECOVERABLE, filestat: undefined };
 
-    const { file } = await this.__getFile();
-    const { modified, ...result } = filestat;
-    result.size = BigInt(file?.size);
-    if (file?.lastModified !== undefined) {
-      result.ctim = msToNs(file.lastModified);
-      if (modified !== file.lastModified) result.mtim = result.ctim;
-      if (result.atim === 0n) result.atim = result.mtim;
+    const { modified, target, ...filestat } = stat;
+    if (target !== undefined) return { err: constants.WASI_ESUCCESS, filestat };
+    try {
+      const info = await this.getInfo();
+      filestat.size = BigInt(info.size);
+      filestat.ctim = msToNs(info.modified);
+      if (modified !== info.modified) filestat.mtim = filestat.ctim;
+      if (filestat.atim === 0n) filestat.atim = filestat.mtim;
+      return { err: constants.WASI_ESUCCESS, filestat };
+    } catch (e) {
+      return { err: getError(e), filestat: undefined };
     }
-    return { err: constants.WASI_ESUCCESS, filestat: result };
   }
 
-  // This function should not be async, in case the local file variable is not
-  // present, this call might not resolve on time
   async addPollSub(
     userdata: UserData,
     eventType: EventType,
     _workerId: number
   ): Promise<PollEvent> {
-    const nbytes = BigInt(
-      this.file ? this.file.size : (await this.__getFile()).file.size
-    );
     return {
       userdata,
       error: constants.WASI_ESUCCESS,
       eventType,
-      nbytes,
+      // Do not wait for the browser, it is not needed if the file is open
+      nbytes: BigInt(this.__file?.size ?? 0),
     };
   }
 }
 
-export class FsaDirectoryDescriptor
-  extends AbstractDirectoryDescriptor
-  implements FsaDescriptor {
-  metadataPath: string;
-  keepMetadata: boolean;
+export class FsaDirectoryDescriptor extends AbstractDirectoryDescriptor {
   static get defaultFilestat(): Filestat {
-    return {
-      dev: 1n,
-      ino: getInodeRandom(),
-      filetype: constants.WASI_FILETYPE_DIRECTORY,
-      nlink: 1n,
-      size: 4096n,
-      atim: 0n,
-      mtim: 0n,
-      ctim: 0n,
-    };
+    return createFilestat(constants.WASI_FILETYPE_DIRECTORY, 4096n);
   }
-  private entries: Dirent[];
+
+  private entries: Dirent[] = [];
 
   constructor(
-    public handle: FileSystemDirectoryHandle,
+    public node: FsaNode,
+    // Names of files and their attributes
+    private list: () => Promise<[string, Filestat][]>,
     fs_flags: Fdflags,
     fs_rights_base: Rights,
-    fs_rights_inheriting: Rights,
-    keepMetadata: boolean
+    fs_rights_inheriting: Rights
   ) {
     super();
-    initFsaDesc(
-      this,
+    this.fdstat = {
       fs_flags,
       fs_rights_base,
       fs_rights_inheriting,
-      keepMetadata
-    );
-    this.fdstat.fs_filetype = constants.WASI_FILETYPE_DIRECTORY;
-    this.entries = [];
-  }
-
-  override async initialize(path: string): Promise<number> {
-    const err = await super.initialize(path);
-    if (err !== constants.WASI_ESUCCESS) return err;
-
-    await initializeFsaDesc(this);
-
-    return constants.WASI_ESUCCESS;
+      fs_filetype: constants.WASI_FILETYPE_DIRECTORY,
+    };
   }
 
   async getFilestat(): Promise<{ err: number; filestat: Filestat }> {
-    if (this.keepMetadata) {
-      const filestat = await getStoredData(this.metadataPath);
-      if (filestat === undefined)
-        return { err: constants.WASI_ENOTRECOVERABLE, filestat: undefined };
-      return { err: constants.WASI_ESUCCESS, filestat };
-    } else {
-      return {
-        err: constants.WASI_ESUCCESS,
-        filestat: FsaDirectoryDescriptor.defaultFilestat,
-      };
-    }
+    const filestat = this.node.getStat
+      ? await this.node.getStat()
+      : FsaDirectoryDescriptor.defaultFilestat;
+    return filestat === undefined
+      ? { err: constants.WASI_ENOTRECOVERABLE, filestat }
+      : { err: constants.WASI_ESUCCESS, filestat };
   }
 
   async setFilestatTimes(atim: Timestamp, mtim: Timestamp): Promise<number> {
-    return setFilestatTimesFsaDesc(this, atim, mtim);
+    const stat = await this.node.getStat?.();
+    if (stat !== undefined)
+      this.node.setStat({ ...stat, atim: atim ?? stat.atim, mtim: mtim ?? stat.mtim });
+    return constants.WASI_ESUCCESS;
   }
 
   async readdir(refresh: boolean): Promise<{ err: number; dirents: Dirent[] }> {
-    let err = constants.WASI_ESUCCESS;
     if (refresh || this.entries.length === 0) {
-      this.entries = [];
-      var i = 1n;
-      // Caused by invalid types, can be fixed by using @types/wicg-file-system-access
-      // @ts-ignore
-      for await (const [name, handle] of this.handle.entries()) {
-        if (name.endsWith(".crswap")) {
-          continue;
-        }
-
-        let filestat;
-        if (this.keepMetadata) {
-          filestat = await getStoredData(`${this.metadataPath}/${name}`);
-        } else {
-          filestat =
-            handle instanceof FileSystemDirectoryHandle
-              ? FsaDirectoryDescriptor.defaultFilestat
-              : FsaFileDescriptor.defaultFilestat;
-        }
-
-        // TODO: revisit errno choice
-        if (filestat === undefined) {
-          err = constants.WASI_ENOTRECOVERABLE;
-        } else {
-          this.entries.push({
-            d_next: i++,
-            d_ino: filestat.ino,
-            name,
-            d_type: filestat.filetype,
-          });
-        }
+      try {
+        this.entries = (await this.list()).map(([name, stat], i) => ({
+          d_next: BigInt(i + 1),
+          d_ino: stat.ino,
+          name,
+          d_type: stat.filetype,
+        }));
+      } catch (e) {
+        return { err: getError(e), dirents: [] };
       }
     }
-    return { err, dirents: this.entries };
+    return { err: constants.WASI_ESUCCESS, dirents: this.entries };
   }
 }

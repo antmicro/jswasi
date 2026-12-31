@@ -3374,4 +3374,4 @@ class FileDescriptorManager$1 {
   }
 }
 
-export { VirtualFS, Stat, constants, VirtualFSError, MAJOR_BITSIZE, MINOR_BITSIZE, MAJOR_MAX, MINOR_MAX, MAJOR_MIN, MINOR_MIN, DeviceManager, DeviceError, mkDev, unmkDev, File, Directory, Symlink, CharacterDev, INodeManager, Fifo, FileDescriptor, FileDescriptorManager$1 as FileDescriptorManager };
+export { DEFAULT_FILE_PERM, DEFAULT_DIRECTORY_PERM, VirtualFS, Stat, constants, VirtualFSError, MAJOR_BITSIZE, MINOR_BITSIZE, MAJOR_MAX, MINOR_MAX, MAJOR_MIN, MINOR_MIN, DeviceManager, DeviceError, mkDev, unmkDev, File, Directory, Symlink, CharacterDev, INodeManager, Fifo, FileDescriptor, FileDescriptorManager$1 as FileDescriptorManager };

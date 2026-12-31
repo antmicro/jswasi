@@ -236,6 +236,7 @@ export class TopLevelFs {
   ): Promise<number> {
     let __path = this.abspath(desc, path);
     if (__path.endsWith("/")) __path = __path.slice(0, -1);
+    if (realpath(__path) === "/") return constants.WASI_EEXIST;
 
     const {
       desc: __desc,
