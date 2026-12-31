@@ -297,45 +297,18 @@ describe("Test proc tree", () => {
     }
   });
 
-  test("Meminfo file should use the data of the browser if it is available", () => {
-    const memoryMock = {
-      jsHeapSizeLimit: 4096,
-      usedJSHeapSize: 1024,
-    };
-
-    Object.defineProperty(global.performance, "memory", {
-      value: memoryMock,
-      configurable: true,
-    });
-
-    let topLevelNode;
-
-    jest.isolateModules(() => {
-      // Used to reload the specialNodes records with performance.memory available
-      const isolatedProc = require("../../src/filesystem/proc-filesystem/proc-tree");
-      isolatedProc.initialize(processManager);
-
-      topLevelNode = isolatedProc.getTopLevelNode(pid);
-    });
-
+  test("Meminfo file should have the total and the free memory", () => {
     jest
-      .spyOn(processManager, "processInfos", "get")
-      .mockReturnValue(dummyProcessInfos(pid));
+      .spyOn(processManager, "getMemory")
+      .mockReturnValue({ total: 4096, used: 1024 });
 
-    const nodes = topLevelNode!.listNodes();
-    expect(nodes.err).toBe(constants.WASI_ESUCCESS);
-    expect(Object.keys(nodes.nodes)).toContain("meminfo");
+    const { err, node } = topLevelNode.getNode("meminfo");
+    expect(err).toBe(constants.WASI_ESUCCESS);
 
-    const meminfoFile = topLevelNode!.getNode("meminfo");
-    expect(meminfoFile.err).toBe(constants.WASI_ESUCCESS);
-
-    const contents = (meminfoFile.node as proc.ProcFile).read();
-
+    const contents = (node as proc.ProcFile).read();
     expect(contents).toContain("MemTotal:              4 kB");
     expect(contents).toContain("MemFree:               3 kB");
     expect(contents).toContain("MemAvailable:          3 kB");
-
-    delete (global.performance as any).memory;
   });
 
   test("Status file should contain basic info", () => {

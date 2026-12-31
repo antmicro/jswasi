@@ -1571,8 +1571,10 @@ async function handleSyscall(
       const lck = new Int32Array(sharedBuffer, 0, 1);
       const sizes = new BigUint64Array(sharedBuffer, 8, 2);
 
+      const { total, used } = processManager.getMemory();
       const { err, space } = await processManager.filesystem.getSpace(
         path,
+        total - used,
         processId
       );
       if (space !== undefined) {

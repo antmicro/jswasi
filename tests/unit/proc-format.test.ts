@@ -212,13 +212,19 @@ describe("Test format of proc files", () => {
   test("Meminfo should count the memory of processes if the browser does not", async () => {
     const values = async () => (await read("/proc/meminfo")).match(/\d+/g).map(Number);
     const total = 4 * 1024 * 1024;
+    const { desc } = await tfs.open("/data", 0, constants.WASI_O_CREAT);
+    await desc.write(new ArrayBuffer(64 * 1024 - EMPTY_MODULE.byteLength));
     manager.processInfos[INIT].signalState[constants.PROCESS_STATE_MEMORY] = 2;
     manager.processInfos[pid].signalState[constants.PROCESS_STATE_MEMORY] = 5;
-    expect(await values()).toEqual([total, total - 7 * 64, total - 7 * 64]);
+    expect(await values()).toEqual([total, total - 8 * 64, total - 8 * 64]);
 
     // The program was replaced by exec
     manager.processInfos[pid].execChild = 9;
-    expect(await values()).toEqual([total, total - 2 * 64, total - 2 * 64]);
+    expect(await values()).toEqual([total, total - 3 * 64, total - 3 * 64]);
+
+    (performance as any).memory = { jsHeapSizeLimit: 4096, usedJSHeapSize: 1024 };
+    expect(await values()).toEqual([4, 3, 3]);
+    delete (performance as any).memory;
   });
 
   test("Size of a filesystem should be available", async () => {
@@ -239,7 +245,7 @@ describe("Test format of proc files", () => {
     );
     delete (performance as any).memory;
     expect(await statfs("/")).toEqual(
-      [constants.WASI_ESUCCESS, EMPTY_MODULE.byteLength, 0]
+      [constants.WASI_ESUCCESS, 2 ** 32, 2 ** 32 - EMPTY_MODULE.byteLength]
     );
     expect(await statfs("/proc")).toEqual([constants.WASI_ESUCCESS, 0, 0]);
     expect((await statfs("/missing"))[0]).toBe(constants.WASI_ENOENT);

@@ -358,24 +358,6 @@ class ExeSymlink extends AbstractProcSymlink {
   }
 }
 
-// Total memory for browsers that do not provide it: the most that one program
-// can use
-const DEFAULT_TOTAL_MEMORY = 2 ** 32;
-
-// Memory in bytes. Only Chromium-based browsers have performance.memory, in
-// other ones the used memory is the memory of all processes.
-function getMemory(): { total: number; used: number } {
-  const memory = (performance as any).memory;
-  if (memory !== undefined)
-    return { total: memory.jsHeapSizeLimit, used: memory.usedJSHeapSize };
-
-  const used = Object.values(processManager.processInfos)
-    // Threads share the memory, and exec releases it
-    .filter(({ id, tgid, execChild }) => id === tgid && execChild === null)
-    .reduce((sum, info) => sum + getPages(info) * constants.WASM_PAGE_SIZE, 0);
-  return { total: Math.max(DEFAULT_TOTAL_MEMORY, used), used };
-}
-
 class MeminfoFile extends AbstractProcFile {
   // kB in /proc/meminfo means kiB
   private toKBWithPadding(val: number): string {
@@ -383,7 +365,7 @@ class MeminfoFile extends AbstractProcFile {
   }
 
   read(): string {
-    const { total: totalMemory, used } = getMemory();
+    const { total: totalMemory, used } = processManager.getMemory();
     const freeMemory = totalMemory - used;
 
     let output = "";

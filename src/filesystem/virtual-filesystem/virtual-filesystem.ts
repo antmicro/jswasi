@@ -42,17 +42,16 @@ export class VirtualFilesystem implements Filesystem {
     return "VirtualFilesystem";
   }
 
-  // Files are in memory. The amount of free memory is known only in browsers
-  // that support performance.memory, see /proc/meminfo.
-  async getSpace(): Promise<FilesystemSpace> {
+  getUsedMemory(): number {
     let used = 0;
     for (const inode of this.virtualFs._iNodeMgr._iNodes.values())
       if (inode instanceof vfs.File) used += inode.getData().byteLength;
+    return used;
+  }
 
-    const memory = (performance as any).memory;
-    const free =
-      memory === undefined ? 0 : memory.jsHeapSizeLimit - memory.usedJSHeapSize;
-    return { total: used + free, free };
+  // Files are in memory, so all of the free memory is available
+  async getSpace(freeMemory: number): Promise<FilesystemSpace> {
+    return { total: this.getUsedMemory() + freeMemory, free: freeMemory };
   }
 
   async mkdirat(desc: Descriptor | undefined, path: string): Promise<number> {

@@ -567,6 +567,7 @@ export class TopLevelFs {
   // Get the size of the filesystem that the path is on
   async getSpace(
     path: string,
+    freeMemory: number,
     workerId: number = -1
   ): Promise<{ err: number; space?: FilesystemSpace }> {
     const { err, fs } = await this.getDescInfo(
@@ -575,7 +576,7 @@ export class TopLevelFs {
       constants.WASI_LOOKUPFLAGS_SYMLINK_FOLLOW
     );
     if (err !== constants.WASI_ESUCCESS) return { err };
-    return { err, space: (await fs.getSpace?.()) ?? { total: 0, free: 0 } };
+    return { err, space: (await fs.getSpace?.(freeMemory)) ?? { total: 0, free: 0 } };
   }
 
   getMounts(): Record<string, Filesystem> {

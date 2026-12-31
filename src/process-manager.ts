@@ -331,6 +331,10 @@ export class ProcessInfo {
   }
 }
 
+// Total memory for browsers that do not provide it: the most that one program
+// can use
+const DEFAULT_TOTAL_MEMORY = 2 ** 32;
+
 export default class ProcessManager {
   public nextProcessId = 0;
   // The process that can't be killed by accident and takes over orphans
@@ -353,6 +357,25 @@ export default class ProcessManager {
     public driverManager: DriverManager,
     public processInfos: Record<number, ProcessInfo> = {}
   ) {}
+
+  // Memory in bytes. Only Chromium-based browsers have performance.memory, in
+  // other ones the used memory is the memory of processes and of files.
+  getMemory(): { total: number; used: number } {
+    const memory = (performance as any).memory;
+    if (memory !== undefined)
+      return { total: memory.jsHeapSizeLimit, used: memory.usedJSHeapSize };
+
+    let used = 0;
+    for (const info of Object.values(this.processInfos))
+      // Threads share the memory, and exec releases it
+      if (info.id === info.tgid && info.execChild === null)
+        used +=
+          Atomics.load(info.signalState, constants.PROCESS_STATE_MEMORY) *
+          constants.WASM_PAGE_SIZE;
+    for (const fs of Object.values(this.filesystem.getMounts()))
+      used += fs.getUsedMemory?.() ?? 0;
+    return { total: Math.max(DEFAULT_TOTAL_MEMORY, used), used };
+  }
 
   // This method wraps syscallCallback with HtermDeviceDriver.wrapCallback method that
   // prints the error message to all terminals upon catching a exception so that user knows
