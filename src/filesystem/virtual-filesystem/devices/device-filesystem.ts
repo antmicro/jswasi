@@ -23,14 +23,17 @@ import { DriverManager, major } from "./driver-manager.js";
 
 type DeviceFilesystemOpts = {
   driverManager: DriverManager;
+  processManager?: ProcessManager;
 };
 
 export class DeviceFilesystem extends VirtualFilesystem {
   private driverManager: DriverManager;
+  private processManager: ProcessManager | undefined;
 
   override async initialize(opts: Object): Promise<number> {
     const __opts = opts as DeviceFilesystemOpts;
     this.driverManager = __opts.driverManager;
+    this.processManager = __opts.processManager;
     return constants.WASI_ESUCCESS;
   }
 
@@ -122,7 +125,15 @@ export class DeviceFilesystem extends VirtualFilesystem {
     }
 
     if (navigated.target._metadata.isCharacterDevice()) {
-      const [major_, minor_] = vfs.unmkDev(navigated.target._metadata.rdev);
+      let [major_, minor_] = vfs.unmkDev(navigated.target._metadata.rdev);
+
+      if (major_ === major.MAJ_TTY) {
+        const tty = this.processManager?.processInfos[workerId]?.tty;
+        if (!tty)
+          return { err: constants.WASI_ENXIO, index: -1, desc: undefined };
+        major_ = tty.maj;
+        minor_ = tty.min;
+      }
 
       const driver = this.driverManager.getDriver(major_ as major);
       const { err, desc } = await driver.getDesc(
@@ -175,7 +186,7 @@ export async function createDeviceFilesystem(
   let devfs = new DeviceFilesystem();
 
   await driverManager.initialize(processManager, devfs);
-  await devfs.initialize({ driverManager });
+  await devfs.initialize({ driverManager, processManager });
 
   await devfs.mknodat(
     undefined,
@@ -192,6 +203,7 @@ export async function createDeviceFilesystem(
     "urandom",
     vfs.mkDev(major.MAJ_MEMORY, memMinor.DEV_URANDOM),
   );
+  await devfs.mknodat(undefined, "tty", vfs.mkDev(major.MAJ_TTY, 0));
   await devfs.mknodat(undefined, "ttyH0", vfs.mkDev(major.MAJ_HTERM, 0));
   await devfs.mknodat(undefined, "ttyH1", vfs.mkDev(major.MAJ_HTERM, 1));
   await devfs.mknodat(

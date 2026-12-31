@@ -16,6 +16,8 @@ export const enum major {
   MAJ_HTERM = 1,
   MAJ_WGET = 2,
   MAJ_WEBSOCKET = 3,
+  // The terminal of the process that opens the device, it has no driver
+  MAJ_TTY = 4,
 }
 
 export class DriverManager {
