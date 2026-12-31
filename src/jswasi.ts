@@ -149,10 +149,12 @@ export class Jswasi {
     // If the init system is present in the filesystem, assume that the rootfs
     // is already initialized
     this.__printk("Reading init system");
-    const { err } = await this.topLevelFs.open(
+    const { err: openErr, desc: initDesc } = await this.topLevelFs.open(
       config.init,
       constants.WASI_LOOKUPFLAGS_SYMLINK_FOLLOW,
     );
+    // The file can be missing even if its metadata exists
+    const err = openErr || (await initDesc.getFilestat()).err;
 
     if (err !== constants.WASI_ESUCCESS) {
       this.__printk('Init system not present');
@@ -293,54 +295,62 @@ export class Jswasi {
     const untared = await untar(tar);
     this.__printk("Extracted rootfs, writing to filesystem");
 
-    const msgHeader = formatKernelLog("");
-
-    function printProgress(i: number) {
-      if (term) {
-        const msg = `\r\x1b[2K${msgHeader}Written ${i} of ${untared.length} files...`
-        term.io.print(msg);
-      }
+    let lastProgress = 0;
+    function printProgress(i: number, isLast: boolean = false) {
+      const now = performance.now();
+      if (!term || (!isLast && now - lastProgress < PROGRESS_INTERVAL)) return;
+      lastProgress = now;
+      term.io.print(
+        `\r\x1b[2K${formatKernelLog("")}Written ${i} of ${untared.length} files...`
+      );
     }
+
+    const writeFile = async (name: string, blob: Blob): Promise<number> => {
+      const { err, desc } = await fs.open(name, 0, constants.WASI_O_CREAT);
+      if (err !== constants.WASI_ESUCCESS) return err;
+      const { err: writeErr } = await desc.write(await blob.arrayBuffer());
+      return writeErr || (await desc.close());
+    };
+
+    // Files do not depend on each other, only on directories and links
+    const writes = new Map<string, Promise<number>>();
+    const finishWrites = async () => {
+      const results = await Promise.all(writes.values());
+      writes.clear();
+      return results.find((err) => err !== constants.WASI_ESUCCESS) ?? constants.WASI_ESUCCESS;
+    };
 
     for (let i = 0; i < untared.length; i++) {
       printProgress(i);
       const entry = untared[i];
+      let err = constants.WASI_ESUCCESS;
       switch (entry.type) {
         case "":
-        case TAR_FILETYPE.FILE: {
-          let { err, desc } = await fs.open(
-            entry.name, 0, constants.WASI_O_CREAT);
-
-          if (err !== constants.WASI_ESUCCESS)
-            return err;
-
-          const stream = (await desc.writableStream()).stream;
-          await entry.blob.stream().pipeTo(stream);
-
-          await desc.close();
+        case TAR_FILETYPE.FILE:
+          if (writes.size >= MAX_PARALLEL_WRITES || writes.has(entry.name))
+            err = await finishWrites();
+          writes.set(entry.name, writeFile(entry.name, entry.blob));
           break;
-        }
-        case TAR_FILETYPE.DIRECTORY: {
-          const err = await fs.createDir(entry.name)
-          if (err !== constants.WASI_ESUCCESS)
-            return err;
-
+        case TAR_FILETYPE.DIRECTORY:
+          err = await fs.createDir(entry.name);
           break;
-        }
-        case TAR_FILETYPE.SYMLINK: {
-          let err = await fs.addSymlink(entry.linkname, entry.name);
-          if (err !== constants.WASI_ESUCCESS)
-            return err;
-
+        case TAR_FILETYPE.SYMLINK:
+          err = await fs.addSymlink(entry.linkname, entry.name);
           break;
-        }
       }
+      if (err !== constants.WASI_ESUCCESS) return err;
     }
-    printProgress(untared.length);
+    const err = await finishWrites();
+    if (err !== constants.WASI_ESUCCESS) return err;
+    printProgress(untared.length, true);
     this.__printk("");
     return constants.WASI_ESUCCESS;
   }
 }
+
+// In milliseconds
+const PROGRESS_INTERVAL = 50;
+const MAX_PARALLEL_WRITES = 32;
 
 const INIT_FSA_ID = "fsa0";
 const BOOT_KERNEL_CONFIG_PATH = "/config.json";
