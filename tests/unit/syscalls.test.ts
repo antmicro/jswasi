@@ -208,3 +208,17 @@ describe("Test fd_prestat_get", () => {
     expect(await prestat(4)).toBe(WASI_EBADF);
   });
 });
+
+test("exec should close the descriptors of the replaced process", async () => {
+  await open("/program");
+  const { fds } = manager.processInfos[0];
+  const spawn = (exec: boolean) => syscall("spawn", {
+    path: "/program", args: [], env: {}, background: !exec, redirects: [], exec,
+  });
+  await spawn(false);
+  expect(manager.processInfos[0].fds).toBe(fds);
+  const close = jest.spyOn(fds.getDesc(0), "close");
+  await spawn(true);
+  expect(close).toHaveBeenCalled();
+  expect(Object.keys(manager.processInfos[0].fds.fdt)).toEqual([]);
+});

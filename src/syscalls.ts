@@ -53,7 +53,7 @@ import {
   UnameNameType,
   ThreadSpawnArgs,
 } from "./types.js";
-import ProcessManager, { DEFAULT_WORK_DIR, DescriptorEntry } from "./process-manager.js";
+import ProcessManager, { DEFAULT_WORK_DIR, DescriptorEntry, FdTable } from "./process-manager.js";
 import { EventSource } from "./devices.js";
 import { basename, msToNs, realpath, nsToTimerDelay, remainingTime } from "./utils.js";
 import { FsaFilesystem } from "./filesystem/fsa-filesystem/fsa-filesystem.js";
@@ -389,8 +389,13 @@ async function handleSyscall(
           if (foreground && terminal !== undefined)
             terminal.foregroundGroup = { pgid: child.pgid, owner: processId };
         }
-        if (exec && !background && child !== undefined)
-          processManager.processInfos[processId].execChild = child.id;
+        if (exec && !background && child !== undefined) {
+          // The new program has its own copies of the descriptors
+          const replaced = processManager.processInfos[processId];
+          replaced.execChild = child.id;
+          replaced.fds.tearDown();
+          replaced.fds = new FdTable([]);
+        }
         const id = await spawned;
         if (env["DEBUG"] === "1") {
           const newProcessName = path.split("/").slice(-1)[0];
