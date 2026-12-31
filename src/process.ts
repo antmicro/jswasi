@@ -302,7 +302,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
 
     const environSize = Object.entries(env).reduce(
       (sum, [key, val]) =>
-        sum + new TextEncoder().encode(`${key}=${val}\0`).byteLength,
+        sum + utils.encodeBytes(`${key}=${val}\0`).byteLength,
       0,
     );
     view.setUint32(environSizePtr, environSize, true);
@@ -322,7 +322,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
       // set pointer address to beginning of next key value pair
       view.setUint32(environ + i * 4, environBuf, true);
       // write string describing the variable to WASM memory
-      const variable = new TextEncoder().encode(`${key}=${val}\0`);
+      const variable = utils.encodeBytes(`${key}=${val}\0`);
       view8.set(variable, environBuf);
       // calculate pointer to next variable
       environBuf += variable.byteLength;
@@ -341,8 +341,10 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     view.setUint32(argc, programArgs.length, true);
     view.setUint32(
       argvBufSize,
-      new TextEncoder().encode(programArgs.join("")).byteLength +
-        programArgs.length,
+      programArgs.reduce(
+        (sum, arg) => sum + utils.encodeBytes(`${arg}\0`).byteLength,
+        0,
+      ),
       true,
     );
 
@@ -359,7 +361,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
       // set pointer address to beginning of next key value pair
       view.setUint32(argv + i * 4, argvBuf, true);
       // write string describing the argument to WASM memory
-      const variable = new TextEncoder().encode(`${arg}\0`);
+      const variable = utils.encodeBytes(`${arg}\0`);
       view8.set(variable, argvBuf);
       // calculate pointer to next variable
       argvBuf += variable.byteLength;

@@ -182,3 +182,23 @@ describe("remainingTime", () => {
     expect(utils.remainingTime(50n, true, 100n)).toBe(0n);
   });
 });
+
+describe("encodeBytes", () => {
+  const encode = (text: string) => Array.from(utils.encodeBytes(text));
+
+  test("encodes text as UTF-8", () => {
+    for (const text of ["", "abc", "zażółć", "\u{1f600}", "\u{1f480}\0"])
+      expect(encode(text)).toEqual(Array.from(new TextEncoder().encode(text)));
+  });
+
+  test("changes lone surrogates back to bytes", () => {
+    expect(encode("\udce9")).toEqual([0xe9]);
+    expect(encode("a\udcff\udc80b\u00e9")).toEqual([0x61, 0xff, 0x80, 0x62, 0xc3, 0xa9]);
+  });
+
+  test("keeps surrogate pairs", () => {
+    // The low surrogate of U+1F480 is U+DC80
+    expect("\u{1f480}".charCodeAt(1)).toBe(0xdc80);
+    expect(encode("\u{1f480}\udc80")).toEqual([0xf0, 0x9f, 0x92, 0x80, 0x80]);
+  });
+});

@@ -83,6 +83,30 @@ export function now(clockId: number, cpuTimeStart: bigint): bigint {
   }
 }
 
+// Encode a string from an argument or a variable. Lone surrogates from U+DC80 to
+// U+DCFF stand for bytes that are not valid UTF-8, like in Python.
+export function encodeBytes(text: string): Uint8Array {
+  const encoder = new TextEncoder();
+  const parts = text
+    .split(/(?<![\uD800-\uDBFF])([\uDC80-\uDCFF])/)
+    .map((part, i) =>
+      i % 2 === 1
+        ? Uint8Array.of(part.charCodeAt(0) & 0xff)
+        : encoder.encode(part)
+    );
+  if (parts.length === 1) return parts[0];
+
+  const result = new Uint8Array(
+    parts.reduce((size, { byteLength }) => size + byteLength, 0)
+  );
+  let offset = 0;
+  for (const part of parts) {
+    result.set(part, offset);
+    offset += part.byteLength;
+  }
+  return result;
+}
+
 export function basename(path: string): string {
   if (path.length === 0) return "";
   if (path == "/") {

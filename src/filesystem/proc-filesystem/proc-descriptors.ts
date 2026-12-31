@@ -11,6 +11,7 @@ import {
 import { UserData, PollEvent, EventType } from "../../types.js";
 import * as proc from "./proc-tree.js";
 import * as constants from "../../constants.js";
+import { encodeBytes } from "../../utils.js";
 
 export class ProcFileDescriptor extends AbstractFileDescriptor {
   private contents: ArrayBuffer;
@@ -29,7 +30,7 @@ export class ProcFileDescriptor extends AbstractFileDescriptor {
       fs_rights_inheriting,
       fs_filetype: this.procNode.getFilestat().filetype,
     };
-    const arr = new TextEncoder().encode(this.procNode.read());
+    const arr = encodeBytes(this.procNode.read());
     this.contents = arr.buffer as ArrayBuffer;
     this.cursor = 0n;
   }
