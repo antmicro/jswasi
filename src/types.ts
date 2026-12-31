@@ -217,6 +217,11 @@ export type CleanInodesArgs = {
   sharedBuffer: SharedArrayBuffer;
 };
 
+export type FdSyncArgs = {
+  sharedBuffer: SharedArrayBuffer;
+  fd: number;
+};
+
 export type FilestatSetSizeArgs = {
   sharedBuffer: SharedArrayBuffer;
   fd: number;

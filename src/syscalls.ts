@@ -34,6 +34,7 @@ import {
   SignalActionsArgs,
   TakeSignalsArgs,
   SetTimerArgs,
+  FdSyncArgs,
   FilestatSetSizeArgs,
   SetpgidArgs,
   SetsidArgs,
@@ -1309,6 +1310,20 @@ async function handleSyscall(
       await processManager.whenContinued(caller);
 
       Atomics.store(lck, 0, exitStatus);
+      Atomics.notify(lck, 0);
+      break;
+    }
+    case "fd_sync": {
+      const { sharedBuffer, fd } = data as FdSyncArgs;
+      const lck = new Int32Array(sharedBuffer, 0, 1);
+
+      const desc = processManager.processInfos[processId].fds.getDesc(fd);
+      const err =
+        desc === undefined
+          ? constants.WASI_EBADF
+          : ((await desc.sync?.()) ?? constants.WASI_ESUCCESS);
+
+      Atomics.store(lck, 0, err);
       Atomics.notify(lck, 0);
       break;
     }

@@ -43,6 +43,7 @@ import {
   SignalActionsArgs,
   TakeSignalsArgs,
   SetTimerArgs,
+  FdSyncArgs,
   FilestatSetSizeArgs,
   SetpgidArgs,
   SetsidArgs,
@@ -100,9 +101,9 @@ type WASICallbacks = {
     newOffset: ptr,
   ) => number;
   fd_close: (fd: number) => number;
-  fd_datasync: any;
+  fd_datasync: (fd: number) => number;
   fd_filestat_set_size: (fd: number, size: bigint) => number;
-  fd_sync: any;
+  fd_sync: (fd: number) => number;
   fd_advise: any;
   fd_allocate: any;
   fd_fdstat_set_flags: any;
@@ -2045,8 +2046,8 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     return err;
   }
 
-  function fd_datasync() {
-    return placeholder();
+  function fd_datasync(fd: number) {
+    return fd_sync(fd);
   }
 
   function fd_filestat_set_size(fd: number, size: bigint) {
@@ -2065,8 +2066,17 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     return Atomics.load(lck, 0);
   }
 
-  function fd_sync() {
-    return placeholder();
+  function fd_sync(fd: number) {
+    if (isDebug()) workerConsoleLog(`fd_sync(${fd})`);
+
+    const sharedBuffer = new SharedArrayBuffer(4);
+    const lck = new Int32Array(sharedBuffer, 0, 1);
+    lck[0] = -1;
+
+    sendToKernel(["fd_sync", { sharedBuffer, fd } as FdSyncArgs]);
+    waitForKernel(lck);
+
+    return Atomics.load(lck, 0);
   }
 
   function path_symlink(

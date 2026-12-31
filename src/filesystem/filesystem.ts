@@ -243,6 +243,13 @@ export interface Descriptor {
   truncate(size: bigint): Promise<number>;
 
   /*
+   * Stores the changes that are only in memory
+   *
+   * @returns status code
+   */
+  sync?(): Promise<number>;
+
+  /*
    * Manipulates the underlying device parameters of special files
    *
    * @param request - request number, specifies which action to execute in the context of a device
