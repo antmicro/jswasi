@@ -1,14 +1,79 @@
 import * as constants from "../../constants.js";
-import ProcessManager from "../../process-manager.js";
+import ProcessManager, { ProcessInfo } from "../../process-manager.js";
 import { Filestat, getInodeRandom } from "../filesystem.js";
 
 let processManager: ProcessManager;
+// The process that opens the file, it is not shown as sleeping
+let readerPid: number;
+
+// Times in proc are in milliseconds, so there are 1000 clock ticks per second.
+// Boot is the time when the page was opened.
+const getUptime = () => Math.round(performance.now());
+
+const getCommand = (info: ProcessInfo) => info.cmd.split("/").pop();
+
+// CPU time of a process with all its threads or of a single thread
+function getCpuTime(info: ProcessInfo, isThread: boolean): number {
+  const infos = Object.values(processManager.processInfos).filter((other) =>
+    isThread ? other === info : other.tgid === info.tgid
+  );
+  return Math.round(
+    infos.reduce(
+      (sum, { cpuTime, runningSince }) =>
+        sum +
+        cpuTime +
+        (runningSince === null ? 0 : performance.now() - runningSince),
+      0
+    )
+  );
+}
+
+function getState(info: ProcessInfo): string {
+  if (processManager.processInfos[info.tgid]?.continueWaiters != null) return "T";
+  return info.runningSince !== null || info.id === readerPid ? "R" : "S";
+}
+
+const STATE_NAMES: Record<string, string> = {
+  R: "running",
+  S: "sleeping",
+  T: "stopped",
+};
+
+// Memory of a process in pages of WebAssembly
+function getPages(info: ProcessInfo): number {
+  const main = processManager.processInfos[info.tgid] ?? info;
+  return Atomics.load(main.signalState, constants.PROCESS_STATE_MEMORY);
+}
+
+const getThreads = (info: ProcessInfo) =>
+  Object.values(processManager.processInfos).filter(
+    ({ tgid }) => tgid === info.tgid
+  ).length;
+
+// A program run by exec has the parent of the process that it replaced
+function getParentId(info: ProcessInfo): number | null {
+  let { id, parentId } = info;
+  for (;;) {
+    const parent = processManager.processInfos[parentId];
+    if (parent === undefined || parent.execChild !== id) return parentId;
+    ({ id, parentId } = parent);
+  }
+}
+
+// Names of filesystems accepted by mount
+const FILESYSTEM_TYPES: Record<string, string> = {
+  VirtualFilesystem: "vfs",
+  FsaFilesystem: "fsa",
+  DeviceFilesystem: "devfs",
+  ProcFilesystem: "proc",
+};
 
 export function initialize(pm: ProcessManager): void {
   processManager = pm;
 }
 
 export function getTopLevelNode(pid: number): TopLevelDirectory {
+  readerPid = pid;
   return new TopLevelDirectory(pid);
 }
 
@@ -157,6 +222,139 @@ class MountinfoFile extends AbstractProcFile {
   }
 }
 
+// The format of /proc/mounts in Linux, unlike in mountinfo
+class MountsFile extends AbstractProcFile {
+  read(): string {
+    const escape = (path: string) =>
+      path.replace(
+        /[ \t\n\\]/g,
+        (char) => `\\${char.charCodeAt(0).toString(8).padStart(3, "0")}`
+      );
+
+    return Object.entries(processManager.filesystem.getMounts())
+      .map(([mountPoint, fs]) => {
+        const type = FILESYSTEM_TYPES[fs.fsname()] ?? fs.fsname();
+        return `${type} ${escape(mountPoint)} ${type} rw 0 0\n`;
+      })
+      .join("");
+  }
+}
+
+class MountsSymlink extends AbstractProcSymlink {
+  read(): string {
+    return "self/mounts";
+  }
+}
+
+class FilesystemsFile extends AbstractProcFile {
+  read(): string {
+    return Object.values(FILESYSTEM_TYPES)
+      .map((type) => `nodev\t${type}\n`)
+      .join("");
+  }
+}
+
+class CpuinfoFile extends AbstractProcFile {
+  read(): string {
+    return Array.from(
+      { length: getSystemTimes().cpus },
+      (_, index) =>
+        `processor\t: ${index}\n` +
+        `model name\t: WebAssembly\n` +
+        `address sizes\t: 32 bits virtual\n\n`
+    ).join("");
+  }
+}
+
+class UptimeFile extends AbstractProcFile {
+  read(): string {
+    const seconds = (ms: number) => (ms / 1000).toFixed(2);
+    return `${seconds(getUptime())} ${seconds(getSystemTimes().idle)}\n`;
+  }
+}
+
+class LoadavgFile extends AbstractProcFile {
+  read(): string {
+    const infos = Object.values(processManager.processInfos);
+    const running = infos.filter((info) => getState(info) === "R").length;
+    const load = processManager.loadAverage.map((value) => value.toFixed(2));
+    return `${load.join(" ")} ${running}/${infos.length} ${processManager.nextProcessId - 1}\n`;
+  }
+}
+
+function getSystemTimes(): { cpus: number; user: number; idle: number } {
+  const cpus = globalThis.navigator?.hardwareConcurrency ?? 1;
+  const user = Object.values(processManager.processInfos).reduce(
+    (sum, info) => sum + getCpuTime(info, true),
+    Math.round(processManager.terminatedCpuTime)
+  );
+  return { cpus, user, idle: Math.max(0, cpus * getUptime() - user) };
+}
+
+class SystemStatFile extends AbstractProcFile {
+  read(): string {
+    const { user, idle } = getSystemTimes();
+    const infos = Object.values(processManager.processInfos);
+    const running = infos.filter((info) => getState(info) === "R").length;
+    const blocked = 0;
+
+    // user, nice, system, idle, iowait, irq, softirq, steal, guest, guest_nice.
+    // It is not known which processor runs a process.
+    return (
+      `cpu  ${user} 0 0 ${idle} 0 0 0 0 0 0\n` +
+      `ctxt 0\n` +
+      `btime ${Math.floor(performance.timeOrigin / 1000)}\n` +
+      `processes ${processManager.nextProcessId}\n` +
+      `procs_running ${running}\n` +
+      `procs_blocked ${blocked}\n`
+    );
+  }
+}
+
+class CmdlineFile extends AbstractProcFile {
+  constructor(private pid: number) {
+    super();
+  }
+
+  read(): string {
+    return processManager.processInfos[this.pid].args
+      .map((arg) => `${arg}\0`)
+      .join("");
+  }
+}
+
+class CommFile extends AbstractProcFile {
+  constructor(private pid: number) {
+    super();
+  }
+
+  read(): string {
+    return `${getCommand(processManager.processInfos[this.pid])}\n`;
+  }
+}
+
+// size, resident, shared, text, lib, data, dt
+class StatmFile extends AbstractProcFile {
+  constructor(private pid: number) {
+    super();
+  }
+
+  read(): string {
+    const pages = getPages(processManager.processInfos[this.pid]);
+    return `${pages} ${pages} 0 0 0 ${pages} 0\n`;
+  }
+}
+
+class ExeSymlink extends AbstractProcSymlink {
+  constructor(private pid: number) {
+    super();
+  }
+
+  read(): string {
+    return processManager.processInfos[this.pid].cmd;
+  }
+}
+
 class MeminfoFile extends AbstractProcFile {
   // kB in /proc/meminfo means kiB
   private toKBWithPadding(val: number): string {
@@ -189,21 +387,35 @@ class StatusFile extends AbstractProcFile {
     const cmd = processInfo.cmd.split("/");
     const name = cmd[cmd.length - 1];
 
+    const state = getState(processInfo);
+    const memory = `${(getPages(processInfo) * constants.WASM_PAGE_SIZE) / 1024} kB`;
+    // Bit n - 1 stands for signal n here, unlike in the kernel
+    const signals = (mask: number) =>
+      (mask >>> 1).toString(16).padStart(16, "0");
+
     // Normally init system has pid of 1 and ppid of 0 (the scheduler)
     // but for us init is at pid 0 and ppid null, which will be mapped to -1 here
     const status =
       `Name:\t${name}\n` +
-      `State:\tR (running)\n` +
+      `State:\t${state} (${STATE_NAMES[state]})\n` +
       `Tgid:\t${processInfo.tgid}\n` +
       `Pid:\t${this.pid}\n` +
-      `PPid:\t${processInfo.parentId ?? -1}\n`;
+      `PPid:\t${getParentId(processInfo) ?? -1}\n` +
+      `Uid:\t0\t0\t0\t0\n` +
+      `Gid:\t0\t0\t0\t0\n` +
+      `VmSize:\t${memory}\n` +
+      `VmRSS:\t${memory}\n` +
+      `Threads:\t${getThreads(processInfo)}\n` +
+      `SigPnd:\t${signals(processInfo.pendingSignals)}\n` +
+      `SigIgn:\t${signals(processInfo.ignoredSignals)}\n` +
+      `SigCgt:\t${signals(processInfo.caughtSignals)}\n`;
 
     return status;
   }
 }
 
-// This mimics proc_pid_stat file up to starttime
-// with many of the values hardcoded to placeholders
+// All fields of the file in Linux, zeros stand for the unknown ones. Unlike in
+// Linux, the page size is 64 kB and there are 1000 clock ticks per second.
 class StatFile extends AbstractProcFile {
   constructor(private pid: number) {
     super();
@@ -211,23 +423,29 @@ class StatFile extends AbstractProcFile {
 
   read(): string {
     const info = processManager.processInfos[this.pid];
-    const cmdPath = info.cmd.split("/");
-    const comm = cmdPath[cmdPath.length - 1];
+    const comm = getCommand(info);
 
-    const startTime = info.timestamp;
+    const utime = getCpuTime(info, this.pid !== info.tgid);
+    // since boot
+    const startTime = Math.max(
+      0,
+      Math.round(info.timestamp - performance.timeOrigin)
+    );
+    // The time that the kernel spends on syscalls is not measured
+    const stime = 0;
+    const cutime = 0;
+    const cstime = 0;
 
-    const currentTime = new Date().getTime();
-    const utime = currentTime - startTime;
-    // we do not differentiate between kernel time and user time,
-    // so these two are the same for now
-    const stime = utime;
+    const pgrp = info.pgid;
+    const terminal = processManager.getTerminal(info.tty);
+    const tpgid =
+      terminal?.foregroundGroup?.pgid ??
+      processManager.processInfos[terminal?.foregroundPid]?.pgid ??
+      -1;
 
-    let cutime = 0;
-    const cstime = cutime;
-
-    // process group ID and terminal process group ID are the same for now - it means that the process is in the foreground of its terminal
-    const pgrp = info.tgid;
-    const tpgid = pgrp;
+    const pages = getPages(info);
+    const priority = 20;
+    const nice = 0;
 
     let tty = info.tty;
     let ttyNumber = 0;
@@ -238,7 +456,25 @@ class StatFile extends AbstractProcFile {
       ttyNumber |= (tty.min & ~0xff) << 12;
     }
 
-    return `${info.id} (${comm}) R ${info.parentId ?? -1} ${pgrp} 0 ${ttyNumber} ${tpgid} 0 0 0 0 0 ${utime} ${stime} ${cutime} ${cstime} -2 0 1 0 ${startTime}\n`;
+    const fields = [
+      this.pid, `(${comm})`, getState(info), getParentId(info) ?? 0, pgrp,
+      0, // session
+      ttyNumber, tpgid,
+      0, 0, 0, 0, 0, // flags, minflt, cminflt, majflt, cmajflt
+      utime, stime, cutime, cstime, priority, nice, getThreads(info),
+      0, // itrealvalue
+      startTime, pages * constants.WASM_PAGE_SIZE, pages,
+      0, 0, 0, 0, 0, 0, // rsslim, startcode, endcode, startstack, kstkesp, kstkeip
+      info.pendingSignals >>> 1,
+      0, // blocked, only the process knows it
+      info.ignoredSignals >>> 1, info.caughtSignals >>> 1,
+      0, 0, 0, // wchan, nswap, cnswap
+      constants.WASI_SIGCHLD, // exit_signal
+      0, 0, 0, 0, 0, 0, // processor, rt_priority, policy, delayacct_blkio_ticks, guest_time, cguest_time
+      0, 0, 0, 0, 0, 0, 0, // start_data, end_data, start_brk, arg_start, arg_end, env_start, env_end
+      0, // exit_code
+    ];
+    return `${fields.join(" ")}\n`;
   }
 }
 
@@ -319,6 +555,12 @@ export class TopLevelDirectory extends AbstractProcDirectory {
   > = {
     self: SelfSymlink,
     sys: SysDirectory,
+    mounts: MountsSymlink,
+    filesystems: FilesystemsFile,
+    cpuinfo: CpuinfoFile,
+    stat: SystemStatFile,
+    uptime: UptimeFile,
+    loadavg: LoadavgFile,
     // Add meminfo only for browsers that support performance.memory API
     // (so Chromium based)
     ...((performance as any).memory !== undefined
@@ -422,6 +664,53 @@ class TaskListDirectory extends AbstractProcDirectory {
   }
 }
 
+// Points to the file that the descriptor is open on. Opening the link opens the
+// file again, so the new descriptor has its own cursor and access rights.
+class FdSymlink extends AbstractProcSymlink {
+  constructor(private pid: number, private fd: number) {
+    super();
+  }
+
+  read(): string {
+    const desc = processManager.processInfos[this.pid].fds.getDesc(this.fd);
+    // Descriptors created by the kernel, for instance event sources
+    return desc.getPath() ?? "anon_inode:[jswasi]";
+  }
+}
+
+class FdDirectory extends AbstractProcDirectory {
+  override listNodes(): { err: number; nodes: Record<string, ProcNode> } {
+    const { fds } = processManager.processInfos[this.pid];
+    const nodes: Record<string, ProcNode> = {};
+
+    for (const fd of Object.keys(fds.fdt))
+      if (fds.getDesc(Number(fd)) !== undefined)
+        nodes[fd] = new FdSymlink(this.pid, Number(fd));
+
+    return { err: constants.WASI_ESUCCESS, nodes };
+  }
+
+  override getNode(name: string): { err: number; node?: ProcNode } {
+    if (name === "") return { err: constants.WASI_ESUCCESS, node: this };
+
+    const { fds } = processManager.processInfos[this.pid];
+    if (!/^\d+$/.test(name) || fds.getDesc(Number(name)) === undefined)
+      return { err: constants.WASI_ENOENT, node: undefined };
+
+    return {
+      err: constants.WASI_ESUCCESS,
+      node: new FdSymlink(this.pid, Number(name)),
+    };
+  }
+
+  protected override getSpecialNodes(): Record<
+    string,
+    new (pid: number) => ProcNode
+  > {
+    return {};
+  }
+}
+
 class TaskDirectory extends AbstractProcDirectory implements ProcNode {
   protected static readonly specialNodes: Record<
     string,
@@ -431,7 +720,13 @@ class TaskDirectory extends AbstractProcDirectory implements ProcNode {
     status: StatusFile,
     environ: EnvironFile,
     stat: StatFile,
+    statm: StatmFile,
+    cmdline: CmdlineFile,
+    comm: CommFile,
+    mounts: MountsFile,
     cwd: CwdSymlink,
+    exe: ExeSymlink,
+    fd: FdDirectory,
   };
 
   protected override getSpecialNodes(): Record<

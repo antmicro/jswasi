@@ -37,7 +37,7 @@ export class ProcFilesystem implements Filesystem {
 
   open(
     path: string,
-    _dirflags: LookupFlags,
+    dirflags: LookupFlags,
     oflags: OpenFlags,
     fs_rights_base: Rights,
     fs_rights_inheriting: Rights,
@@ -80,8 +80,14 @@ export class ProcFilesystem implements Filesystem {
     if (start === -1) {
       index = -1;
       if (err === constants.WASI_ESUCCESS) {
+        // The caller follows a symlink and checks its target
+        const isFollowed =
+          dirflags & constants.WASI_LOOKUPFLAGS_SYMLINK_FOLLOW &&
+          currentNode.getFilestat().filetype ===
+            constants.WASI_FILETYPE_SYMBOLIC_LINK;
         if (
           oflags & constants.WASI_O_DIRECTORY &&
+          !isFollowed &&
           currentNode.getFilestat().filetype !==
             constants.WASI_FILETYPE_DIRECTORY
         ) {

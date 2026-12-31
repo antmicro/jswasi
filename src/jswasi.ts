@@ -22,6 +22,8 @@ declare global {
   }
 }
 
+const LOAD_AVERAGE_INTERVAL = 5000;
+
 export class Jswasi {
   private processManager: ProcessManager;
   private topLevelFs: TopLevelFs;
@@ -210,6 +212,10 @@ export class Jswasi {
     await this.topLevelFs.createDir("/proc");
     this.__printk('Mounting proc filesystem');
     await this.topLevelFs.addMountFs("/proc", new ProcFilesystem(this.processManager));
+    setInterval(
+      () => this.processManager.updateLoadAverage(LOAD_AVERAGE_INTERVAL),
+      LOAD_AVERAGE_INTERVAL
+    );
 
     await this.topLevelFs.createDir("/tmp");
     this.__printk('Mounting temp filesystem');

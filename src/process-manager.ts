@@ -226,6 +226,11 @@ export class ProcessInfo {
   public execChild: number | null = null;
   // Called when the process is continued, null if it is not stopped
   public continueWaiters: (() => void)[] | null = null;
+  public args: string[] = [];
+  // Time that the process spent outside of syscalls, in milliseconds
+  public cpuTime = 0;
+  // Beginning of the time that is not in cpuTime yet, null in a syscall
+  public runningSince: number | null = null;
   // Sends SIGALRM. `end` is a point in time and `interval` is a duration, both
   // in milliseconds.
   public timer: {
@@ -269,6 +274,18 @@ export class ProcessInfo {
     this.pgid = id;
   }
 
+  // The kernel does not reply to a syscall before it is done, so the process
+  // runs only between them
+  enterSyscall() {
+    if (this.runningSince === null) return;
+    this.cpuTime += performance.now() - this.runningSince;
+    this.runningSince = null;
+  }
+
+  leaveSyscall() {
+    this.runningSince = performance.now();
+  }
+
   get pendingSignals(): number {
     return Atomics.load(this.signalState, constants.SIGNAL_STATE_PENDING);
   }
@@ -280,6 +297,10 @@ export class ProcessInfo {
 
 export default class ProcessManager {
   public nextProcessId = 0;
+  // CPU time of the processes that do not exist anymore
+  public terminatedCpuTime = 0;
+  // Average number of running processes in the last 1, 5 and 15 minutes
+  public loadAverage = [0, 0, 0];
   public compiledModules: Record<string, WebAssembly.Module> = {};
   public moduleMemoryInfos: Record<string, ModuleMemoryInfo> = {};
 
@@ -504,6 +525,8 @@ export default class ProcessManager {
     ) {
       this.terminateProcess(id, constants.EXIT_INTERRUPTED);
     } else {
+      this.processInfos[id].args = args;
+      this.processInfos[id].leaveSyscall();
       // TODO: pass module through SharedArrayBuffer to save on copying time (it seems to be a big bottleneck)
       this.processInfos[id].worker.postMessage([
         "start",
@@ -556,6 +579,8 @@ export default class ProcessManager {
     worker.onmessage = (event) => this.syscallCallback(event, this);
     const module = this.compiledModules[process.cmd];
 
+    this.processInfos[id].args = process.args;
+    this.processInfos[id].leaveSyscall();
     this.processInfos[id].worker.postMessage([
       "start_thread",
       module,
@@ -714,11 +739,29 @@ export default class ProcessManager {
     waiters.forEach((resolve) => resolve());
   }
 
+  // Has to be called every `interval` milliseconds
+  updateLoadAverage(interval: number) {
+    const running = Object.values(this.processInfos).filter(
+      ({ runningSince }) => runningSince !== null
+    ).length;
+    this.loadAverage = [1, 5, 15].map((minutes, i) => {
+      const decay = Math.exp(-interval / (minutes * 60_000));
+      return this.loadAverage[i] * decay + running * (1 - decay);
+    });
+  }
+
   // The program may have replaced the process, see `execChild`
   private hasStoppedProgram(process: ProcessInfo): boolean {
     while (process.execChild !== null)
       process = this.processInfos[process.execChild];
     return process.continueWaiters !== null;
+  }
+
+  // Check if the process waits for a program that it runs in the foreground
+  hasForegroundChild(process: ProcessInfo): boolean {
+    return process.children.some(
+      (id) => (this.processInfos[id]?.parentLock ?? null) !== null
+    );
   }
 
   isStopped(pid: number): boolean {
@@ -1038,6 +1081,8 @@ export default class ProcessManager {
 
     clearTimeout(process.timer?.timeout);
     process.worker.terminate();
+    process.enterSyscall();
+    this.terminatedCpuTime += process.cpuTime;
 
     // remove process from process array, this has to be done before terminating
     // the children so that they don't try to give the control back to it
@@ -1086,6 +1131,7 @@ export default class ProcessManager {
     if (id !== 0 && process.parentLock != null) {
       Atomics.store(process.parentLock, 0, exitNo);
       Atomics.notify(process.parentLock, 0);
+      parent?.leaveSyscall();
     }
 
     if (id=== 0) {

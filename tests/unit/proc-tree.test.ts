@@ -105,7 +105,9 @@ describe("Test proc tree", () => {
       .spyOn(processManager, "processInfos", "get")
       .mockReturnValue(dummyThreadInfos(tgid, tid));
 
-    const expectedNodes = ["mountinfo", "status", "cwd", "environ", "stat", "task"];
+    const expectedNodes = [
+      "mountinfo", "status", "cwd", "environ", "stat", "statm", "cmdline", "comm", "mounts", "exe", "fd", "task",
+    ];
     const threadDirectory = topLevelNode.getNode(String(tid));
     expect(threadDirectory.err).toBe(constants.WASI_ESUCCESS);
 
@@ -169,7 +171,9 @@ describe("Test proc tree", () => {
     const taskDirectory = (taskListDirectory.node! as proc.ProcDirectory).getNode(mockedTgid.toString());
     expect(taskDirectory.err).toBe(constants.WASI_ESUCCESS);
 
-    const expectedNodes = ["mountinfo", "status", "cwd", "environ", "stat"];
+    const expectedNodes = [
+      "mountinfo", "status", "cwd", "environ", "stat", "statm", "cmdline", "comm", "mounts", "exe", "fd",
+    ];
     const nodes = (taskDirectory.node! as proc.ProcDirectory).listNodes();
     expect(nodes.err).toBe(constants.WASI_ESUCCESS);
 

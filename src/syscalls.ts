@@ -69,6 +69,27 @@ export default async function syscallCallback(
   event: MessageEvent,
   processManager: ProcessManager
 ): Promise<void> {
+  const [processId, action] = event.data;
+  const process = processManager.processInfos[processId];
+  // The process does not wait for the message to be printed
+  const isBlocking = action !== "console";
+
+  if (isBlocking) process?.enterSyscall();
+  await handleSyscall(event, processManager);
+  // The spawn syscall lasts until a foreground child terminates
+  if (
+    isBlocking &&
+    process !== undefined &&
+    process === processManager.processInfos[processId] &&
+    !processManager.hasForegroundChild(process)
+  )
+    process.leaveSyscall();
+}
+
+async function handleSyscall(
+  event: MessageEvent,
+  processManager: ProcessManager
+): Promise<void> {
   const [processId, action, data] = event.data;
   const fullCommand = processManager.processInfos[processId].cmd;
   const processName = fullCommand.substr(fullCommand.lastIndexOf("/") + 1);

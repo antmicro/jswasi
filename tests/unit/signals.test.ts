@@ -465,6 +465,39 @@ describe("Test stopped processes", () => {
   });
 });
 
+describe("Test accounting", () => {
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  test("Only time between syscalls should count", async () => {
+    const process = manager.processInfos[pid];
+    await sleep(30);
+    const wait = syscall(pid, "take_signals", { wait: true });
+    await setActions(INIT, bit(WASI_SIGCHLD));
+    const { cpuTime } = process;
+    expect(cpuTime).toBeGreaterThan(20);
+    expect(process.runningSince).toBeNull();
+    await sleep(30);
+    process.caughtSignals = bit(WASI_SIGTERM);
+    await kill(pid, WASI_SIGTERM);
+    await wait;
+    expect(process.cpuTime).toBe(cpuTime);
+    expect(process.runningSince).not.toBeNull();
+  });
+
+  test("Waiting for a foreground child should not count", async () => {
+    const lock = new Int32Array(new SharedArrayBuffer(4));
+    const process = manager.processInfos[pid];
+    const child = await spawn(pid, lock);
+    await syscall(pid, "getpgid", { pid: 0 }); // stands for spawn
+    expect(process.runningSince).toBeNull();
+    await sleep(20);
+    const before = manager.terminatedCpuTime;
+    await kill(child, WASI_SIGKILL);
+    expect(process.runningSince).not.toBeNull();
+    expect(manager.terminatedCpuTime).toBeGreaterThan(before + 10);
+  });
+});
+
 describe("Test timers", () => {
   const { WASI_SIGALRM } = constants;
   const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));

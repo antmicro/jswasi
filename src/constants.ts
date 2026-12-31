@@ -143,7 +143,10 @@ export const WASI_SIGXFSZ = 24;
 // Fields of the memory with signals that a process shares with the kernel
 export const SIGNAL_STATE_PENDING = 0;
 export const SIGNAL_STATE_STOPPED = 1; // the process waits as long as it is 1
-export const SIGNAL_STATE_SIZE = 2;
+export const PROCESS_STATE_MEMORY = 2; // in pages
+export const SIGNAL_STATE_SIZE = 3;
+
+export const WASM_PAGE_SIZE = 65536;
 
 export const WASI_FILETYPE_UNKNOWN = 0;
 export const WASI_FILETYPE_BLOCK_DEVICE = 1;

@@ -12,6 +12,7 @@ export function dummyProcessInfos(pid: number): Record<number, ProcessInfo> {
   let pinfos: Record<number, ProcessInfo> = {};
 
   pinfos[pid] = {
+    id: pid,
     pid: pid,
     tgid: pid,
     cmd: "foo",
@@ -30,6 +31,12 @@ export function dummyProcessInfos(pid: number): Record<number, ProcessInfo> {
     tty: null,
     isForeground: false,
     children: [],
+    pgid: pid,
+    args: ["foo", "bar"],
+    cpuTime: 0,
+    runningSince: null,
+    signalState: new Int32Array(3),
+    timestamp: Date.now(),
   };
 
   return pinfos;
@@ -42,6 +49,7 @@ export function dummyThreadInfos(tgid: number, pid: number): Record<number, Proc
   let pinfos: Record<number, ProcessInfo> = {};
 
   pinfos[pid] = {
+    id: pid,
     pid: pid,
     tgid: tgid,
     cmd: "oof",
@@ -60,6 +68,12 @@ export function dummyThreadInfos(tgid: number, pid: number): Record<number, Proc
     tty: null,
     isForeground: false,
     children: [],
+    pgid: tgid,
+    args: ["foo", "bar"],
+    cpuTime: 0,
+    runningSince: null,
+    signalState: new Int32Array(3),
+    timestamp: Date.now(),
   }
 
   return pinfos

@@ -240,6 +240,12 @@ onmessage = async (e) => {
 
 // TODO: add class for msg sent to kernel
 function sendToKernel(msg: any) {
+  if (signalState !== undefined && memory !== undefined)
+    Atomics.store(
+      signalState,
+      constants.PROCESS_STATE_MEMORY,
+      memory.buffer.byteLength / constants.WASM_PAGE_SIZE,
+    );
   // @ts-ignore
   postMessage([myself, ...msg]);
 }

@@ -1,0 +1,208 @@
+import { describe, test, expect, beforeEach, afterEach } from "@jest/globals";
+import ProcessManager, { FdTable } from "../../src/process-manager";
+import { DriverManager } from "../../src/filesystem/virtual-filesystem/devices/driver-manager";
+import { ProcFilesystem } from "../../src/filesystem/proc-filesystem/proc-filesystem";
+import { TopLevelFs } from "../../src/filesystem/top-level-fs";
+import { VirtualFilesystem } from "../../src/filesystem/virtual-filesystem/virtual-filesystem";
+import * as constants from "../../src/constants";
+
+// Programs for Linux have to understand these files
+describe("Test format of proc files", () => {
+  const EMPTY_MODULE = Uint8Array.of(0, 0x61, 0x73, 0x6d, 1, 0, 0, 0);
+  const INIT = 0;
+  const globals = globalThis as any;
+
+  let manager: ProcessManager;
+  let tfs: TopLevelFs;
+  let pid: number;
+
+  const spawn = (parent: number | null, args: string[], lock: Int32Array | null = null) =>
+    manager.spawnProcess(
+      parent, lock, "/program", new FdTable({}), args, {}, lock === null, "/"
+    );
+
+  async function read(path: string, reader = INIT): Promise<string> {
+    const { err, desc } = await tfs.open(
+      path, constants.WASI_LOOKUPFLAGS_SYMLINK_FOLLOW, 0, 0,
+      constants.WASI_RIGHTS_ALL, constants.WASI_RIGHTS_ALL, reader
+    );
+    expect(err).toBe(constants.WASI_ESUCCESS);
+    return (await desc.read_str()).content;
+  }
+
+  // Fields of proc_pid_stat(5), the first one has index 1
+  async function stat(id: number, reader = INIT): Promise<string[]> {
+    const content = await read(`/proc/${id}/stat`, reader);
+    const [, head, comm, rest] = content.match(/^(\d+) \((.*)\) (.*)\n$/);
+    return ["", head, comm, ...rest.split(" ")];
+  }
+
+  beforeEach(async () => {
+    globals.Worker = class {
+      postMessage() {}
+      terminate() {}
+    };
+    globals.window = {};
+
+    tfs = new TopLevelFs();
+    const vfs = new VirtualFilesystem();
+    await vfs.initialize({});
+    await tfs.addMountFs("/", vfs);
+    const { desc } = await tfs.open("/program", 0, constants.WASI_O_CREAT);
+    await desc.write(EMPTY_MODULE.buffer as ArrayBuffer);
+
+    manager = new ProcessManager("process.js", tfs, new DriverManager());
+    await tfs.createDir("/proc");
+    await tfs.addMountFs("/proc", new ProcFilesystem(manager));
+    await spawn(null, ["init"]);
+    pid = await spawn(INIT, ["program", "a b", ""]);
+  });
+
+  afterEach(() => {
+    delete globals.Worker;
+    delete globals.window;
+  });
+
+  test("Stat of a process should have all fields", async () => {
+    manager.setProcessGroup(INIT, pid, 0);
+    const info = manager.processInfos[pid];
+    info.signalState[constants.PROCESS_STATE_MEMORY] = 5;
+
+    const fields = await stat(pid);
+    expect(fields.length - 1).toBe(52);
+    expect(fields.slice(3).every((field) => /^(-?\d+|[RST])$/.test(field))).toBe(true);
+    expect(fields[1]).toBe(String(pid));
+    expect(fields[2]).toBe("program");
+    expect(fields[4]).toBe(String(INIT));
+    expect(fields[5]).toBe(String(pid));
+    expect(fields[20]).toBe("1");
+    expect(fields[23]).toBe(String(5 * 65536));
+    expect(fields[24]).toBe("5");
+    expect((await read(`/proc/${pid}/statm`)).split(" ").slice(0, 2)).toEqual(["5", "5"]);
+    expect((await stat(INIT))[4]).toBe("0");
+
+    // in clock ticks since boot
+    const age = performance.now() - Number(fields[22]);
+    expect(age).toBeGreaterThanOrEqual(-2);
+    expect(age).toBeLessThan(1000);
+  });
+
+  test("Process should have its own CPU time", async () => {
+    const info = manager.processInfos[pid];
+    info.enterSyscall();
+    info.cpuTime = 1234;
+    expect((await stat(pid)).slice(14, 18)).toEqual(["1234", "0", "0", "0"]);
+    info.leaveSyscall();
+    info.runningSince -= 500;
+    expect(Number((await stat(pid))[14])).toBeGreaterThanOrEqual(1734);
+  });
+
+  test("State should be visible", async () => {
+    const info = manager.processInfos[pid];
+    expect((await stat(pid))[3]).toBe("R");
+    info.enterSyscall();
+    expect((await stat(pid))[3]).toBe("S");
+    expect((await stat(pid, pid))[3]).toBe("R"); // it reads its own file
+    manager.sendSignal(pid, constants.WASI_SIGSTOP);
+    expect((await stat(pid))[3]).toBe("T");
+    expect(await read(`/proc/${pid}/status`)).toContain("State:\tT (stopped)\n");
+  });
+
+  test("Status should show signals", async () => {
+    const info = manager.processInfos[pid];
+    info.ignoredSignals = 1 << constants.WASI_SIGHUP;
+    info.caughtSignals = 1 << constants.WASI_SIGTERM;
+    const status = await read(`/proc/${pid}/status`);
+    expect(status).toContain("SigIgn:\t0000000000000001\n");
+    expect(status).toContain("SigCgt:\t0000000000004000\n");
+  });
+
+  test("Program that replaced a process should have its parent", async () => {
+    const program = await spawn(pid, ["program"], new Int32Array(new SharedArrayBuffer(4)));
+    expect((await stat(program))[4]).toBe(String(pid));
+    manager.processInfos[pid].execChild = program;
+    expect((await stat(program))[4]).toBe(String(INIT));
+  });
+
+  test("Symlink to a directory should be openable as a directory", async () => {
+    const { err, desc } = await tfs.open(
+      "/proc/self", constants.WASI_LOOKUPFLAGS_SYMLINK_FOLLOW,
+      constants.WASI_O_DIRECTORY, 0, constants.WASI_RIGHTS_ALL,
+      constants.WASI_RIGHTS_ALL, pid
+    );
+    expect(err).toBe(constants.WASI_ESUCCESS);
+    expect((await desc.readdir(true)).dirents.map(({ name }) => name)).toContain("stat");
+  });
+
+  test("Open files should be listed and openable", async () => {
+    const open = async (path: string) => {
+      const { err, desc } = await tfs.open(
+        path, constants.WASI_LOOKUPFLAGS_SYMLINK_FOLLOW, 0, 0,
+        constants.WASI_RIGHTS_ALL, constants.WASI_RIGHTS_ALL, pid
+      );
+      expect(err).toBe(constants.WASI_ESUCCESS);
+      return desc;
+    };
+    const file = await open("/program");
+    const fd = manager.processInfos[pid].fds.addFile(file);
+
+    const { dirents } = await (await open("/proc/self/fd")).readdir(true);
+    expect(dirents.map(({ name }) => name)).toEqual([String(fd)]);
+    expect((await tfs.readLink(undefined, `/proc/${pid}/fd/${fd}`)).path).toBe("/program");
+
+    await file.seek(4n, constants.WASI_WHENCE_SET);
+    const again = await open(`/proc/self/fd/${fd}`);
+    expect(new Uint8Array((await again.read(4)).buffer)).toEqual(EMPTY_MODULE.slice(0, 4));
+
+    for (const name of ["77", "x", "0x0", "-1"])
+      expect((await tfs.open(`/proc/${pid}/fd/${name}`)).err).toBe(constants.WASI_ENOENT);
+  });
+
+  test("Arguments and name should be available", async () => {
+    expect(await read(`/proc/${pid}/cmdline`)).toBe("program\0a b\0\0");
+    expect(await read(`/proc/${pid}/comm`)).toBe("program\n");
+    expect((await tfs.readLink(undefined, `/proc/${pid}/exe`)).path).toBe("/program");
+  });
+
+  test("Mounts should have the format of fstab", async () => {
+    await tfs.createDir("/a b");
+    await tfs.addMountFs("/a b", new VirtualFilesystem());
+    const mounts = "vfs / vfs rw 0 0\nproc /proc proc rw 0 0\nvfs /a\\040b vfs rw 0 0\n";
+    expect(await read("/proc/mounts")).toBe(mounts);
+    expect(await read("/proc/self/mounts")).toBe(mounts);
+    expect(await read("/proc/filesystems")).toContain("nodev\tvfs\n");
+  });
+
+  test("CPU time of all processes should be reported", async () => {
+    manager.processInfos[pid].enterSyscall();
+    manager.processInfos[INIT].enterSyscall();
+    manager.processInfos[pid].cpuTime = 1000;
+    manager.processInfos[INIT].cpuTime = 0;
+    manager.terminatedCpuTime = 500;
+    const [cpu, ...rest] = (await read("/proc/stat")).split("\n");
+    expect(cpu).toMatch(/^cpu  1500 0 0 \d+ 0 0 0 0 0 0$/);
+    expect(rest).toContain("processes 2");
+    expect(await read("/proc/uptime")).toMatch(/^\d+\.\d\d \d+\.\d\d\n$/);
+  });
+
+  test("Processors should be listed", async () => {
+    const original = Object.getOwnPropertyDescriptor(globals, "navigator");
+    Object.defineProperty(globals, "navigator", {
+      value: { hardwareConcurrency: 3 }, configurable: true,
+    });
+    const cpuinfo = await read("/proc/cpuinfo");
+    expect(cpuinfo.match(/^processor\t: \d$/gm)).toEqual(
+      ["processor\t: 0", "processor\t: 1", "processor\t: 2"]
+    );
+    if (original) Object.defineProperty(globals, "navigator", original);
+    else delete globals.navigator;
+  });
+
+  test("Load average should follow the number of running processes", async () => {
+    expect(await read("/proc/loadavg")).toBe("0.00 0.00 0.00 2/2 1\n");
+    for (let i = 0; i < 12; i++) manager.updateLoadAverage(5000);
+    const [one, five] = (await read("/proc/loadavg")).split(" ").map(Number);
+    expect(one).toBeCloseTo(2 * (1 - Math.exp(-1)), 1);
+    expect(five).toBeLessThan(one);
+  });
+});
