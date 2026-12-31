@@ -215,6 +215,7 @@ type WASIThreadsCallbacks = {
 const CPUTIME_START = utils.msToNs(performance.now());
 
 let started: boolean;
+let isTerminated = false;
 let mod: string;
 let myself: number;
 let programArgs: string[];
@@ -266,16 +267,46 @@ function sendToKernel(msg: any, transfer: Transferable[] = []) {
 }
 
 function workerConsoleLog(msg: any) {
-  // you can control debug logs dynamically based on DEBUG env variable
+  if (isDebug()) sendToKernel(["console", msg]);
+}
+
+// you can control debug logs dynamically based on DEBUG env variable
+function isDebug(): boolean {
+  const debug = env["DEBUG"];
+  return !!debug && debug !== "0" && debug !== "false";
+}
+
+// The browser needs two seconds to stop a worker that waits or computes, and
+// until then the worker keeps its thread and memory. The kernel wakes it up, so
+// that it stops on its own.
+function stopIfTerminated() {
   if (
-    env["DEBUG"] &&
-    !(env["DEBUG"] === "0" || env["DEBUG"] === "false" || env["DEBUG"] === "")
-  ) {
-    sendToKernel(["console", msg]);
-  }
+    signalState === undefined ||
+    Atomics.load(signalState, constants.PROCESS_STATE_TERMINATED) === 0
+  )
+    return;
+
+  isTerminated = true;
+  self.close();
+  // Programs can catch JavaScript exceptions, but not a trap. The module has one
+  // function that executes `unreachable`.
+  const trap = new WebAssembly.Module(
+    Uint8Array.of(
+      0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0,
+      7, 5, 1, 1, 0x66, 0, 0, 10, 5, 1, 3, 0, 0, 11
+    )
+  );
+  (new WebAssembly.Instance(trap).exports["f"] as () => void)();
+}
+
+function waitForKernel(lock: Int32Array) {
+  stopIfTerminated();
+  Atomics.wait(lock, 0, -1);
+  stopIfTerminated();
 }
 
 function doExit(exitCode: number) {
+  if (isTerminated) return;
   workerConsoleLog("calling close()");
   sendToKernel(["proc_exit", exitCode]);
   // eslint-disable-next-line no-restricted-globals
@@ -386,7 +417,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     const fd_flags = new Uint8Array(sharedBuffer, 24, 1);
 
     sendToKernel(["fd_fdstat_get", { sharedBuffer, fd } as FdFdstatGetArgs]);
-    Atomics.wait(lck, 0, -1);
+    waitForKernel(lck);
 
     const err = Atomics.load(lck, 0);
     if (err !== constants.WASI_ESUCCESS) {
@@ -448,7 +479,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
       { sharedBuffer, fd, size: writeLen, offset } as FdWriteArgs,
     ]);
 
-    Atomics.wait(lck, 0, -1);
+    waitForKernel(lck);
 
     const err = Atomics.load(lck, 0);
     if (err === 0) {
@@ -513,7 +544,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     const lck = new Int32Array(sharedBuffer, 0, 1);
     lck[0] = -1;
     sendToKernel(["fd_close", { sharedBuffer, fd } as FdCloseArgs]);
-    Atomics.wait(lck, 0, -1);
+    waitForKernel(lck);
 
     return Atomics.load(lck, 0);
   }
@@ -529,7 +560,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     const statBuf = new DataView(sharedBuffer, 4);
 
     sendToKernel(["fd_filestat_get", { sharedBuffer, fd } as FilestatGetArgs]);
-    Atomics.wait(lck, 0, -1);
+    waitForKernel(lck);
 
     const err = Atomics.load(lck, 0);
     if (err !== constants.WASI_ESUCCESS) {
@@ -594,7 +625,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     const readLen = new Int32Array(sharedBuffer, 4, 1);
 
     sendToKernel([syscall, { sharedBuffer, fd, len, offset } as FdReadArgs]);
-    Atomics.wait(lck, 0, -1);
+    waitForKernel(lck);
 
     const err = Atomics.load(lck, 0);
     if (err !== constants.WASI_ESUCCESS) {
@@ -663,7 +694,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
       "fd_readdir",
       { sharedBuffer, fd, cookie, bufLen } as FdReaddirArgs,
     ]);
-    Atomics.wait(lck, 0, -1);
+    waitForKernel(lck);
 
     const err = Atomics.load(lck, 0);
     if (err !== constants.WASI_ESUCCESS) {
@@ -690,7 +721,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
       "fd_seek",
       { sharedBuffer, fd, offset, whence: whence_ } as FdSeekArgs,
     ]);
-    Atomics.wait(lck, 0, -1);
+    waitForKernel(lck);
 
     const err = Atomics.load(lck, 0);
     workerConsoleLog(`fd_seek returned ${err}, file_pos = ${file_pos[0]}`);
@@ -721,7 +752,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
       "path_create_directory",
       { sharedBuffer, fd, path } as PathCreateDirectoryArgs,
     ]);
-    Atomics.wait(lck, 0, -1);
+    waitForKernel(lck);
 
     return Atomics.load(lck, 0);
   }
@@ -755,7 +786,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
       "path_filestat_get",
       { sharedBuffer, fd, path, lookupFlags } as FilestatGetArgs,
     ]);
-    Atomics.wait(lck, 0, -1);
+    waitForKernel(lck);
 
     const err = Atomics.load(lck, 0);
     workerConsoleLog(`path_filestat_get returned ${err}`);
@@ -837,7 +868,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         fdFlags,
       } as PathOpenArgs,
     ]);
-    Atomics.wait(lck, 0, -1);
+    waitForKernel(lck);
 
     const err = Atomics.load(lck, 0);
     workerConsoleLog(`path_open returned ${err}`);
@@ -1002,7 +1033,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         ]);
 
         // wait for child process to finish
-        Atomics.wait(lck, 0, -1);
+        waitForKernel(lck);
         const err = Atomics.load(lck, 0);
         const childPID = new Int32Array(sharedBuffer, 4, 1);
         const userBuffer = new Uint32Array(2);
@@ -1041,7 +1072,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
 
         sendToKernel(["chdir", { dir, sharedBuffer } as ChdirArgs]);
 
-        Atomics.wait(lck, 0, -1);
+        waitForKernel(lck);
 
         const err = Atomics.load(lck, 0);
         workerConsoleLog(`chdir returned ${err}`);
@@ -1066,7 +1097,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           "getcwd",
           { bufLen, sharedBuffer } as GetCwdArgs,
         ]);
-        Atomics.wait(lck, 0, -1);
+        waitForKernel(lck);
         const err = Atomics.load(lck, 0);
 
         const output =
@@ -1100,7 +1131,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         const { key, value }: { key: string; value: string } = JSON.parse(json);
         workerConsoleLog(`set_env(${key}, ${value})`);
         sendToKernel(["set_env", { key, value, sharedBuffer } as SetEnvArgs]);
-        Atomics.wait(lck, 0, -1);
+        waitForKernel(lck);
         const err = Atomics.load(lck, 0);
 
         if (err === constants.WASI_ESUCCESS) {
@@ -1131,7 +1162,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           "set_echo",
           { shouldEcho: echo, sharedBuffer } as SetEchoArgs,
         ]);
-        Atomics.wait(lck, 0, -1);
+        waitForKernel(lck);
 
         return {
           exitStatus: constants.EXIT_SUCCESS,
@@ -1156,7 +1187,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         workerConsoleLog(`isatty(${fd})`);
 
         sendToKernel(["isatty", { sharedBuffer, fd } as IsAttyArgs]);
-        Atomics.wait(lck, 0, -1);
+        waitForKernel(lck);
 
         let err = Atomics.load(lck, 0);
         const isattyPtr = new Uint8Array(sharedBuffer, 4, 4);
@@ -1186,7 +1217,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         workerConsoleLog(`getpid()`);
 
         sendToKernel(["getpid", { sharedBuffer } as GetPidArgs]);
-        Atomics.wait(lck, 0, -1);
+        waitForKernel(lck);
 
         const pidArray = new Uint8Array(sharedBuffer, 4, 4);
         outputBuffer.set(pidArray, 0);
@@ -1228,7 +1259,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           "event_source_fd",
           { sharedBuffer, eventMask } as EventSourceArgs,
         ]);
-        Atomics.wait(lck, 0, -1);
+        waitForKernel(lck);
 
         let returnCode = Atomics.load(lck, 0);
         const fileDescriptor = new Uint8Array(sharedBuffer, 4, 4);
@@ -1254,7 +1285,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           "attach_sigint",
           { sharedBuffer, fd } as AttachSigIntArgs,
         ]);
-        Atomics.wait(lck, 0, -1);
+        waitForKernel(lck);
 
         let returnCode = Atomics.load(lck, 0);
         return {
@@ -1268,7 +1299,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         workerConsoleLog("clean_inodes()");
         lck[0] = -1;
         sendToKernel(["clean_inodes", { sharedBuffer } as CleanInodesArgs]);
-        Atomics.wait(lck, 0, -1);
+        waitForKernel(lck);
         return {
           exitStatus: Atomics.load(lck, 0),
           outputSize: 0,
@@ -1290,7 +1321,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           "kill",
           { sharedBuffer, processId, signalNumber } as KillArgs,
         ]);
-        Atomics.wait(lck, 0, -1);
+        waitForKernel(lck);
 
         return {
           exitStatus: Atomics.load(lck, 0),
@@ -1321,7 +1352,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           "signal_actions",
           { sharedBuffer, caught, ignored } as SignalActionsArgs,
         ]);
-        Atomics.wait(lck, 0, -1);
+        waitForKernel(lck);
 
         outputBuffer.set(new Uint8Array(sharedBuffer, 4, outputSize), 0);
 
@@ -1349,7 +1380,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         workerConsoleLog(`take_signals(${wait})`);
 
         sendToKernel(["take_signals", { sharedBuffer, wait } as TakeSignalsArgs]);
-        Atomics.wait(lck, 0, -1);
+        waitForKernel(lck);
 
         outputBuffer.set(new Uint8Array(sharedBuffer, 4, outputSize), 0);
 
@@ -1382,7 +1413,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           "set_timer",
           { sharedBuffer, value, interval } as SetTimerArgs,
         ]);
-        Atomics.wait(lck, 0, -1);
+        waitForKernel(lck);
 
         outputBuffer.set(new Uint8Array(sharedBuffer, 4, outputSize), 0);
 
@@ -1401,7 +1432,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         workerConsoleLog(`setpgid(${pid}, ${pgid})`);
 
         sendToKernel(["setpgid", { sharedBuffer, pid, pgid } as SetpgidArgs]);
-        Atomics.wait(lck, 0, -1);
+        waitForKernel(lck);
 
         return {
           exitStatus: Atomics.load(lck, 0),
@@ -1438,7 +1469,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           ["fork", { sharedBuffer, memory: copy, arg } as ForkArgs],
           [copy]
         );
-        Atomics.wait(lck, 0, -1);
+        waitForKernel(lck);
 
         outputBuffer.set(new Uint8Array(sharedBuffer, 4, 4), 0);
 
@@ -1455,7 +1486,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         workerConsoleLog("setsid()");
 
         sendToKernel(["setsid", { sharedBuffer } as SetsidArgs]);
-        Atomics.wait(lck, 0, -1);
+        waitForKernel(lck);
 
         return {
           exitStatus: Atomics.load(lck, 0),
@@ -1480,7 +1511,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         workerConsoleLog(`getpgid(${pid})`);
 
         sendToKernel(["getpgid", { sharedBuffer, pid } as GetpgidArgs]);
-        Atomics.wait(lck, 0, -1);
+        waitForKernel(lck);
 
         outputBuffer.set(new Uint8Array(sharedBuffer, 4, 4), 0);
 
@@ -1514,7 +1545,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           "waitpid",
           { sharedBuffer, pid, options } as WaitpidArgs,
         ]);
-        Atomics.wait(lck, 0, -1);
+        waitForKernel(lck);
 
         outputBuffer.set(new Uint8Array(sharedBuffer, 4, outputSize), 0);
 
@@ -1549,7 +1580,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           { sharedBuffer, fd, command: func } as IoctlArgs,
         ]);
 
-        Atomics.wait(lck, 0, -1);
+        waitForKernel(lck);
         let len = 0;
         if (rw === utils.ioc.IOWR || rw === utils.ioc.IOR) {
           outputBuffer.set(sharedArgBuffer);
@@ -1624,7 +1655,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           } as MountArgs,
         ]);
 
-        Atomics.wait(lck, 0, -1);
+        waitForKernel(lck);
         const exitStatus = Atomics.load(lck, 0);
 
         workerConsoleLog(`mount returned ${exitStatus}`);
@@ -1663,7 +1694,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           } as UmountArgs,
         ]);
 
-        Atomics.wait(lck, 0, -1);
+        waitForKernel(lck);
         const exitStatus = Atomics.load(lck, 0);
 
         workerConsoleLog(`umount returned ${exitStatus}`);
@@ -1684,7 +1715,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         lck[0] = -1;
 
         sendToKernel(["socket", { ...args, sharedBuffer } as SocketArgs]);
-        Atomics.wait(lck, 0, -1);
+        waitForKernel(lck);
 
         outputBuffer.set(new Uint8Array(sharedBuffer, 4, size), 0);
         return {
@@ -1716,7 +1747,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           } as MknodArgs,
         ]);
 
-        Atomics.wait(lck, 0, -1);
+        waitForKernel(lck);
         const exitStatus = Atomics.load(lck, 0);
 
         workerConsoleLog(`mknod returned ${exitStatus}`);
@@ -1745,7 +1776,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         workerConsoleLog(`statfs(${path})`);
 
         sendToKernel(["statfs", { sharedBuffer, path } as StatfsArgs]);
-        Atomics.wait(lck, 0, -1);
+        waitForKernel(lck);
 
         outputBuffer.set(new Uint8Array(sharedBuffer, 8, outputSize), 0);
 
@@ -1769,7 +1800,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           "uname",
           { sharedBuffer, bufLen: buf_len, nameType: name_type } as UnameArgs,
         ]);
-        Atomics.wait(lck, 0, -1);
+        waitForKernel(lck);
         const err = Atomics.load(lck, 0);
 
         const output =
@@ -1852,7 +1883,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         bufferLen,
       } as PathReadlinkArgs,
     ]);
-    Atomics.wait(lck, 0, -1);
+    waitForKernel(lck);
 
     const err = Atomics.load(lck, 0);
     if (err !== constants.WASI_ESUCCESS) {
@@ -1882,7 +1913,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
       "path_remove_directory",
       { sharedBuffer, fd, path } as PathRemoveEntryArgs,
     ]);
-    Atomics.wait(lck, 0, -1);
+    waitForKernel(lck);
 
     return Atomics.load(lck, 0);
   }
@@ -1915,7 +1946,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
       "path_rename",
       { sharedBuffer, oldFd, oldPath, newFd, newPath } as PathRenameArgs,
     ]);
-    Atomics.wait(lck, 0, -1);
+    waitForKernel(lck);
     return Atomics.load(lck, 0);
   }
 
@@ -1936,7 +1967,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
       "path_unlink_file",
       { sharedBuffer, fd, path } as PathRemoveEntryArgs,
     ]);
-    Atomics.wait(lck, 0, -1);
+    waitForKernel(lck);
 
     return Atomics.load(lck, 0);
   }
@@ -1950,6 +1981,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
       // Atomics.wait is slow even if it returns at once
       if (Atomics.load(signalState, constants.SIGNAL_STATE_STOPPED) !== 0)
         Atomics.wait(signalState, constants.SIGNAL_STATE_STOPPED, 1);
+      stopIfTerminated();
       if (Atomics.load(signalState, constants.SIGNAL_STATE_PENDING) !== 0)
         return constants.WASI_EINTR;
     }
@@ -1969,7 +2001,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     const fileType = new Uint8Array(sharedBuffer, 8, 1);
 
     sendToKernel(["fd_prestat_get", { sharedBuffer, fd } as FdPrestatGetArgs]);
-    Atomics.wait(lck, 0, -1);
+    waitForKernel(lck);
 
     const err = Atomics.load(lck, 0);
     if (err === constants.WASI_ESUCCESS) {
@@ -1998,7 +2030,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
       "fd_prestat_dir_name",
       { sharedBuffer, fd, pathLen } as FdPrestatDirNameArgs,
     ]);
-    Atomics.wait(lck, 0, -1);
+    waitForKernel(lck);
 
     const err = Atomics.load(lck, 0);
     if (err === constants.WASI_ESUCCESS) {
@@ -2028,7 +2060,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
       "fd_filestat_set_size",
       { sharedBuffer, fd, size } as FilestatSetSizeArgs,
     ]);
-    Atomics.wait(lck, 0, -1);
+    waitForKernel(lck);
 
     return Atomics.load(lck, 0);
   }
@@ -2073,7 +2105,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
       } as PathSymlinkArgs,
     ]);
 
-    Atomics.wait(lck, 0, -1);
+    waitForKernel(lck);
 
     let err = Atomics.load(lck, 0);
     workerConsoleLog(`path_symlink returned ${err}`);
@@ -2120,7 +2152,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
       } as PathLinkArgs,
     ]);
 
-    Atomics.wait(lck, 0, -1);
+    waitForKernel(lck);
 
     return Atomics.load(lck, 0);
   }
@@ -2234,7 +2266,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           timeout: minRemaining,
         } as PollOneoffArgs,
       ]);
-      Atomics.wait(lock, 0, -1);
+      waitForKernel(lock);
     }
 
     const nOccured = lock[1];
@@ -2276,7 +2308,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
       "fd_fdstat_set_flags",
       { sharedBuffer, fd, flags } as FdFdstatSetFlagsArgs,
     ]);
-    Atomics.wait(lck, 0, -1);
+    waitForKernel(lck);
 
     const err = Atomics.load(lck, 0);
     workerConsoleLog(`fd_fdstat_set_flags returned error: ${err}`);
@@ -2296,7 +2328,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
       "fd_renumber",
       { sharedBuffer, fd, newFd } as FdRenumberArgs,
     ]);
-    Atomics.wait(lck, 0, -1);
+    waitForKernel(lck);
 
     const err = Atomics.load(lck, 0);
     workerConsoleLog(`fd_renumber returned ${err}`);
@@ -2313,7 +2345,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     lck[0] = -1;
 
     sendToKernel(["fd_tell", { sharedBuffer, fd } as FdTellArgs]);
-    Atomics.wait(lck, 0, -1);
+    waitForKernel(lck);
 
     const err = Atomics.load(lck, 0);
     if (err === constants.WASI_ESUCCESS) {
@@ -2355,7 +2387,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         fst_flags,
       } as FilestatSetTimesArgs,
     ]);
-    Atomics.wait(lck, 0, -1);
+    waitForKernel(lck);
     const err = Atomics.load(lck, 0);
     workerConsoleLog(`path_filestat_set_times returned ${err}`);
     return err;
@@ -2407,7 +2439,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         fst_flags,
       } as FilestatSetTimesArgs,
     ]);
-    Atomics.wait(lck, 0, -1);
+    waitForKernel(lck);
     const err = Atomics.load(lck, 0);
     workerConsoleLog(`fd_filestat_set_times returned ${err}`);
     return err;
@@ -2473,7 +2505,7 @@ function WASIThreads(): WASIThreadsCallbacks {
 
     sendToKernel(["thread-spawn",
                  { sharedBuffer, processMemory: memory, startArgsPtr: startArgs } as ThreadSpawnArgs]);
-    Atomics.wait(lck, 0, -1);
+    waitForKernel(lck);
 
     const tid = Atomics.load(lck, 0);
     return tid;

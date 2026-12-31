@@ -512,6 +512,8 @@ describe("Test fork", () => {
       }
       terminate() {}
     };
+    // Workers that were started before
+    manager["spareWorkers"].length = 0;
   });
 
   test("Child should inherit the state of its parent", async () => {

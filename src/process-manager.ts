@@ -14,7 +14,7 @@ import {
   getWasmImportedMemoryInfo,
   ModuleMemoryInfo,
 } from "./memory-import.js";
-import { MAX_TIMER_DELAY } from "./utils.js";
+import { MAX_TIMER_DELAY, basename } from "./utils.js";
 
 export const DEFAULT_WORK_DIR = "/home/ant";
 export const DEFAULT_ENV = {
@@ -34,7 +34,6 @@ export const DEFAULT_ENV = {
 };
 
 export const WASM_EXECUTABLE_MAGICNUMBER = 0x6D736100; // \0asm
-export const SHELL_SCRIPT_MAGICNUMBER = 8483; // bytes of a shebang
 
 export class DescriptorEntry {
   desc: Descriptor;
@@ -190,6 +189,15 @@ const STOP_BY_DEFAULT =
   (1 << constants.WASI_SIGTTIN) |
   (1 << constants.WASI_SIGTTOU);
 
+type Program = {
+  module: WebAssembly.Module;
+  memoryInfo: ModuleMemoryInfo;
+};
+
+const MAX_SHEBANG_LENGTH = 130;
+// `fork` and `exec` need two workers for one command
+const SPARE_WORKERS = 2;
+
 export type TTY = { maj: number; min: number } | null;
 
 // Final state of a child process
@@ -254,6 +262,8 @@ export class ProcessInfo {
   // Stops the syscall that the process is waiting for
   public interrupt: (() => void) | null = null;
   public terminationNotifier: EventSource | null = null;
+  // Memory with the result of the last syscall
+  public syscallBuffer: SharedArrayBuffer | undefined = undefined;
   public timestamp: number;
   children: number[];
   // Background children that terminated, but nobody waited for them yet
@@ -282,6 +292,22 @@ export class ProcessInfo {
     this.children = [];
     this.pgid = id;
     this.sid = id;
+  }
+
+  // Wake the worker up first, see `stopIfTerminated` in process.ts. Threads do
+  // not have access to `signalState`.
+  stopWorker() {
+    if (this.id === this.tgid) {
+      Atomics.store(this.signalState, constants.PROCESS_STATE_TERMINATED, 1);
+      Atomics.store(this.signalState, constants.SIGNAL_STATE_STOPPED, 0);
+      Atomics.notify(this.signalState, constants.SIGNAL_STATE_STOPPED);
+      if (this.syscallBuffer !== undefined) {
+        const lock = new Int32Array(this.syscallBuffer, 0, 1);
+        Atomics.store(lock, 0, constants.WASI_EINTR);
+        Atomics.notify(lock, 0);
+      }
+    }
+    this.worker.terminate();
   }
 
   // The kernel does not reply to a syscall before it is done, so the process
@@ -313,8 +339,13 @@ export default class ProcessManager {
   public terminatedCpuTime = 0;
   // Average number of running processes in the last 1, 5 and 15 minutes
   public loadAverage = [0, 0, 0];
-  public compiledModules: Record<string, WebAssembly.Module> = {};
-  public moduleMemoryInfos: Record<string, ModuleMemoryInfo> = {};
+  // Programs by the path of their file, symbolic links are resolved
+  private programs: Record<
+    string,
+    { size: bigint; mtim: bigint; program: Promise<Program> }
+  > = {};
+  // Workers that have already loaded the script and wait for a process
+  private spareWorkers: Worker[] = [];
 
   constructor(
     private readonly scriptName: string,
@@ -342,6 +373,80 @@ export default class ProcessManager {
     syscallCallback;
   }
 
+  // Starting a worker takes longer than everything else that is needed to start
+  // a process, so some of them are always ready
+  private takeWorker(): Worker {
+    while (this.spareWorkers.length <= SPARE_WORKERS)
+      this.spareWorkers.push(new Worker(this.scriptName, { type: "module" }));
+    return this.spareWorkers.shift();
+  }
+
+  // Get the compiled program or the interpreter of a script. A program is
+  // compiled again only if its file has changed.
+  private async loadProgram(
+    path: string,
+    isInterpreter: boolean = false
+  ): Promise<{
+    err: number;
+    program?: Program;
+    script?: { interpreter: string; arg: string };
+  }> {
+    const { err, desc } = await this.filesystem.open(
+      path,
+      constants.WASI_LOOKUPFLAGS_SYMLINK_FOLLOW
+    );
+    if (err !== constants.WASI_ESUCCESS) {
+      console.error(`No such ${isInterpreter ? "shell" : "binary"}: ${path}`);
+      return { err };
+    }
+
+    try {
+      const { filestat } = await desc.getFilestat();
+      const cached = this.programs[desc.getPath()];
+      if (
+        cached !== undefined &&
+        cached.size === filestat?.size &&
+        cached.mtim === filestat?.mtim
+      )
+        return { err, program: await cached.program };
+
+      const { err: readErr, buffer } = await desc.pread(MAX_SHEBANG_LENGTH, 0n);
+      if (readErr !== constants.WASI_ESUCCESS) {
+        console.error(`Failed to read the magic number from a file: ${readErr}`);
+        return { err: readErr };
+      }
+
+      const header = new Uint8Array(buffer);
+      if (header[0] === 0x23 && header[1] === 0x21 && !isInterpreter) {
+        const text = new TextDecoder("UTF-8").decode(header.subarray(2));
+        if (!/[ \n]/.test(text)) return { err: constants.WASI_ENOEXEC };
+        const [, interpreter, arg] = text.split("\n")[0].trim().match(/^(\S*) ?(.*)$/);
+        if (interpreter === "") return { err: constants.WASI_ENOEXEC };
+
+        const result = await this.loadProgram(interpreter, true);
+        return { ...result, script: { interpreter, arg } };
+      }
+      if (
+        header.length < 4 ||
+        new DataView(buffer).getUint32(0, true) !== WASM_EXECUTABLE_MAGICNUMBER
+      )
+        return { err: constants.WASI_ENOEXEC };
+
+      const program = desc.arrayBuffer().then(async ({ buffer: code }) => ({
+        module: await WebAssembly.compile(code),
+        memoryInfo: getWasmImportedMemoryInfo(code),
+      }));
+      if (filestat !== undefined) {
+        const { size, mtim } = filestat;
+        this.programs[desc.getPath()] = { size, mtim, program };
+        program.catch(() => delete this.programs[desc.getPath()]);
+      }
+      return { err, program: await program };
+    } finally {
+      await desc.close();
+    }
+  }
+
   async spawnProcess(
     parentId: number | null,
     parentLock: Int32Array | null,
@@ -357,7 +462,7 @@ export default class ProcessManager {
     const id = this.nextProcessId;
     const tgid = id;
     this.nextProcessId += 1;
-    const worker = new Worker(this.scriptName, { type: "module" });
+    const worker = this.takeWorker();
 
     if (tty === null) {
       if (this.processInfos[parentId] != undefined)
@@ -401,131 +506,25 @@ export default class ProcessManager {
       if (term != null) term.foregroundPid = id;
     }
 
-    let hasShebang = false;
-    let interpreter = "";
-    let interpreterArg = "";
-
-    // save compiled module to cache
-    // TODO: this will run into trouble if file is replaced after first usage (cached version will be invalid)
+    let program: Program;
     try {
-      if (!this.compiledModules[command]) {
-        const { err, desc } = await this.filesystem.open(
-          command,
-          constants.WASI_LOOKUPFLAGS_SYMLINK_FOLLOW
-        );
-        if (err !== constants.WASI_ESUCCESS) {
-          console.error(`No such binary: ${command}`);
-          await this.terminateProcess(id, err);
-          return err;
-        }
-
-        const { err: readErr, buffer } = await desc.read(4);
-
-        if (readErr !== constants.WASI_ESUCCESS) {
-          console.error(`Failed to read the magic number from a file: ${readErr}`);
-          await this.terminateProcess(id, readErr);
-          await desc.close();
-          return readErr;
-        }
-
-        const headerView = new Uint32Array(buffer);
-
-        const isExecutable = headerView[0] === WASM_EXECUTABLE_MAGICNUMBER;
-        hasShebang = (headerView[0] & 0xFFFF) === SHELL_SCRIPT_MAGICNUMBER;
-
-        if (!isExecutable && !hasShebang) {
-          await this.terminateProcess(id, constants.WASI_ENOEXEC);
-          await desc.close();
-          return constants.WASI_ENOEXEC;
-        }
-
-        if (hasShebang) {
-          const maxShebangLength = 128;
-
-          await desc.seek(2n, constants.WASI_WHENCE_SET);
-          let buf;
-
-          try {
-            buf = new TextDecoder("UTF-8", { fatal: true }).decode((await desc.read(maxShebangLength)).buffer);
-          } catch (_) {
-            await this.terminateProcess(id, constants.WASI_ENOEXEC);
-            await desc.close();
-            return constants.WASI_ENOEXEC;
-          }
-
-          await desc.close();
-
-          if (!buf.includes("\n") && !buf.includes(" ")) {
-            await this.terminateProcess(id, constants.WASI_ENOEXEC);
-            return constants.WASI_ENOEXEC;
-          }
-
-          const line = buf.split("\n")[0].trim();
-          const separatorIndex = line.indexOf(" ");
-
-          if (separatorIndex === -1) interpreter = line;
-          else {
-            interpreter = line.slice(0, separatorIndex);
-            interpreterArg = line.slice(separatorIndex + 1);
-          }
-
-          const { desc: interpreterDesc, err } = await this.filesystem.open(
-            interpreter,
-            constants.WASI_LOOKUPFLAGS_SYMLINK_FOLLOW
-          );
-
-          if (err === constants.WASI_ESUCCESS) {
-            const buffer = (await interpreterDesc.arrayBuffer()).buffer;
-            await interpreterDesc.close();
-
-            if (!this.compiledModules[interpreter]) {
-              this.moduleMemoryInfos[interpreter] =
-                getWasmImportedMemoryInfo(buffer);
-              this.compiledModules[interpreter] =
-                await WebAssembly.compile(buffer);
-            }
-          } else {
-            console.error(`No such shell: ${interpreter}`);
-            await this.terminateProcess(id, constants.WASI_ENOENT);
-            return constants.WASI_ENOENT;
-          }
-        } else if (isExecutable) {
-          const buffer = (await desc.arrayBuffer()).buffer;
-          await desc.close();
-          this.moduleMemoryInfos[command] = getWasmImportedMemoryInfo(buffer);
-          this.compiledModules[command] = await WebAssembly.compile(buffer);
-        }
+      const result = await this.loadProgram(command);
+      if (result.err !== constants.WASI_ESUCCESS) {
+        await this.terminateProcess(id, result.err);
+        return result.err;
       }
-    } catch (e) {
-      let errno;
-      if (
-        (e as Error).message ===
-        "WebAssembly.compile(): BufferSource argument is empty"
-      ) {
-        errno = constants.WASI_ESUCCESS;
-      } else {
-        errno = constants.WASI_ENOEXEC;
+      ({ program } = result);
+
+      if (result.script !== undefined) {
+        const { interpreter, arg } = result.script;
+        args[0] = command;
+        if (arg !== "") args.unshift(arg);
+        args.unshift(basename(interpreter));
+        command = interpreter;
       }
-      await this.terminateProcess(id, errno);
+    } catch (_) {
+      await this.terminateProcess(id, constants.WASI_ENOEXEC);
       throw Error("invalid binary");
-    }
-
-    if (hasShebang) {
-      if (interpreter === "") {
-        await this.terminateProcess(id, constants.WASI_ENOEXEC);
-        return constants.WASI_ENOEXEC;
-      }
-
-      const interpreterPaths = interpreter.split("/");
-      const shellName = interpreterPaths[interpreterPaths.length - 1];
-
-      args[0] = command;
-
-      if (interpreterArg !== "")
-        args.unshift(interpreterArg);
-
-      args.unshift(shellName);
-      command = interpreter;
     }
 
     if (
@@ -539,16 +538,16 @@ export default class ProcessManager {
       this.terminateProcess(id, constants.EXIT_INTERRUPTED);
     } else {
       this.processInfos[id].args = args;
-      this.processInfos[id].module = this.compiledModules[command];
+      this.processInfos[id].module = program.module;
       this.processInfos[id].leaveSyscall();
       // TODO: pass module through SharedArrayBuffer to save on copying time (it seems to be a big bottleneck)
       this.processInfos[id].worker.postMessage([
         "start",
-        this.compiledModules[command],
+        program.module,
         id,
         args,
         env,
-        this.moduleMemoryInfos[command],
+        program.memoryInfo,
         this.processInfos[id].signalState,
       ]);
     }
@@ -561,7 +560,7 @@ export default class ProcessManager {
   forkProcess(parentId: number, memory: ArrayBuffer, arg: number): number {
     const id = this.nextProcessId++;
     const parent = this.processInfos[parentId];
-    const worker = new Worker(this.scriptName, { type: "module" });
+    const worker = this.takeWorker();
     const child = new ProcessInfo(
       id,
       id,
@@ -603,7 +602,7 @@ export default class ProcessManager {
     startArgsPtr: number,
   ): Promise<number> {
     const id = this.nextProcessId++;
-    const worker = new Worker(this.scriptName, { type: "module" });
+    const worker = this.takeWorker();
 
     const process = this.processInfos[processId];
 
@@ -1189,7 +1188,7 @@ export default class ProcessManager {
           : null;
 
     clearTimeout(process.timer?.timeout);
-    process.worker.terminate();
+    process.stopWorker();
     process.enterSyscall();
     this.terminatedCpuTime += process.cpuTime;
 

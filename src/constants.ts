@@ -144,7 +144,8 @@ export const WASI_SIGXFSZ = 24;
 export const SIGNAL_STATE_PENDING = 0;
 export const SIGNAL_STATE_STOPPED = 1; // the process waits as long as it is 1
 export const PROCESS_STATE_MEMORY = 2; // in pages
-export const SIGNAL_STATE_SIZE = 3;
+export const PROCESS_STATE_TERMINATED = 3; // the worker has to stop
+export const SIGNAL_STATE_SIZE = 4;
 
 export const WASM_PAGE_SIZE = 65536;
 

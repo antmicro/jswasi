@@ -80,7 +80,10 @@ export default async function syscallCallback(
   // The process does not wait for the message to be printed
   const isBlocking = action !== "console";
 
-  if (isBlocking) process?.enterSyscall();
+  if (isBlocking && process !== undefined) {
+    process.enterSyscall();
+    process.syscallBuffer = event.data[2]?.sharedBuffer;
+  }
   await handleSyscall(event, processManager);
   // The spawn syscall lasts until a foreground child terminates
   if (
@@ -404,6 +407,8 @@ async function handleSyscall(
           replaced.execChild = child.id;
           replaced.fds.tearDown();
           replaced.fds = new FdTable([]);
+          // The memory of the process is not needed anymore
+          replaced.stopWorker();
         }
         const id = await spawned;
         if (env["DEBUG"] === "1") {
