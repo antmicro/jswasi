@@ -351,7 +351,11 @@ export class TopLevelFs {
     const __dinfo1 = await this.getDescInfo(
       __source,
       workerId,
-      constants.WASI_LOOKUPFLAGS_SYMLINK_FOLLOW
+      constants.WASI_LOOKUPFLAGS_SYMLINK_FOLLOW,
+      0,
+      // Fifos count descriptors that can read or write
+      0n,
+      0n
     );
 
     // If the source path doesn't correspond to an existing filesystem entry,
@@ -376,7 +380,10 @@ export class TopLevelFs {
     const __dinfo2 = await this.getDescInfo(
       __target,
       workerId,
-      constants.WASI_LOOKUPFLAGS_SYMLINK_FOLLOW
+      constants.WASI_LOOKUPFLAGS_SYMLINK_FOLLOW,
+      0,
+      0n,
+      0n
     );
 
     // target path exists, additional checks need to be performed to check

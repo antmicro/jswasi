@@ -18,6 +18,12 @@ import {
   setStoredData,
 } from "./metadata.js";
 
+import {
+  createNamedFifo,
+  openNamedFifo,
+} from "../virtual-filesystem/devices/named-fifo.js";
+// @ts-ignore
+import * as vfs from "../../third_party/vfs.js";
 import { initMetadataPath, mapErr, getTopLevelHandle, getHostDirectoryHandle } from "./utils.js";
 import {
   FsaDirectoryDescriptor,
@@ -44,6 +50,9 @@ type FsaFilesystemOpts = {
 export class FsaFilesystem implements Filesystem {
   private rootHandle: FileSystemDirectoryHandle;
   private keepMetadata: boolean;
+  // Data of fifos is only in memory. On disk, each of them is an empty file and
+  // there is a list of their metadata paths.
+  private fifos: Record<string, vfs.Fifo> = {};
 
   fsname(): string {
     return "FsaFilesystem";
@@ -155,7 +164,12 @@ export class FsaFilesystem implements Filesystem {
       (handle as FileSystemDirectoryHandle).removeEntry(name, {
         recursive: false,
       });
-      await delStoredData(`${await initMetadataPath(handle)}/${name}`);
+      const metadataPath = `${await initMetadataPath(handle)}/${name}`;
+      await delStoredData(metadataPath);
+      if (this.fifos[metadataPath] !== undefined) {
+        delete this.fifos[metadataPath];
+        await this.storeFifos();
+      }
       return constants.WASI_ESUCCESS;
     } catch (e) {
       let __err = constants.WASI_EINVAL;
@@ -326,6 +340,12 @@ export class FsaFilesystem implements Filesystem {
     fdflags: Fdflags,
     _workerId: number
   ): Promise<{ err: number; index: number; desc: Descriptor }> {
+    const fifo = this.fifos[this.getRootHandle().name + path];
+    if (fifo !== undefined)
+      return openNamedFifo(
+        fifo, oflags, fs_rights_base, fs_rights_inheriting, fdflags
+      );
+
     let result = await this.getHandle(path, true, undefined);
     let err = result.err,
       index = result.index,
@@ -536,6 +556,15 @@ export class FsaFilesystem implements Filesystem {
     );
     await initializeFsaDesc(destDesc);
 
+    const fifo = this.fifos[srcDesc.metadataPath];
+    if (fifo !== undefined || this.fifos[destDesc.metadataPath] !== undefined) {
+      if (destDesc.metadataPath === srcDesc.metadataPath)
+        return constants.WASI_ESUCCESS;
+      if (fifo === undefined) delete this.fifos[destDesc.metadataPath];
+      else this.fifos[destDesc.metadataPath] = fifo;
+      await this.storeFifos();
+    }
+
     while (true) {
       const { err, buffer } = await srcDesc.read(BUFSIZE);
       if (err !== constants.WASI_ESUCCESS) return err;
@@ -592,16 +621,76 @@ export class FsaFilesystem implements Filesystem {
       return constants.WASI_EINVAL;
     }
 
+    if (this.keepMetadata) {
+      const paths = await getStoredData(this.fifosKey());
+      if (Array.isArray(paths)) paths.forEach((path) => this.addFifo(path));
+    }
+
     return constants.WASI_ESUCCESS;
   }
 
+  // It must not start with the name of the filesystem, like metadata paths do
+  private fifosKey(): string {
+    return `fifos:${this.getRootHandle().name}`;
+  }
+
+  private async storeFifos(): Promise<void> {
+    await setStoredData(this.fifosKey(), Object.keys(this.fifos));
+  }
+
+  private addFifo(metadataPath: string) {
+    const fifo = new vfs.Fifo({
+      ino: Number(getInodeRandom()),
+      mode: vfs.DEFAULT_FILE_PERM,
+      uid: 0,
+      gid: 0,
+    });
+    createNamedFifo(fifo);
+    this.fifos[metadataPath] = fifo;
+  }
+
+  // Only fifos are supported. They need metadata, because otherwise there is no
+  // way to tell them from regular files later.
   async mknodat(
-    _desc: Descriptor | undefined,
-    _path: string,
-    _dev: number,
+    desc: Descriptor | undefined,
+    path: string,
+    dev: number,
     _args: Object
   ): Promise<number> {
-    return constants.WASI_EINVAL;
+    if (dev >= 0) return constants.WASI_EINVAL;
+    if (!this.keepMetadata) return constants.WASI_EPERM;
+    if (desc !== undefined && !(desc instanceof FsaDirectoryDescriptor))
+      return constants.WASI_EINVAL;
+
+    const parent = await this.getHandle(
+      dirname(path),
+      true,
+      (desc as FsaDirectoryDescriptor)?.handle
+    );
+    if (parent.err !== constants.WASI_ESUCCESS) return parent.err;
+    const directory = parent.handle as FileSystemDirectoryHandle;
+    const name = basename(path);
+
+    const { err } = await this.getHandle(name, false, directory);
+    if (err === constants.WASI_ESUCCESS || err === constants.WASI_EISDIR)
+      return constants.WASI_EEXIST;
+    if (err !== constants.WASI_ENOENT) return err;
+
+    const file = await directory.getFileHandle(name, { create: true });
+    const metadataPath = await initMetadataPath(file);
+    await setStoredData(metadataPath, {
+      dev: 1n,
+      ino: getInodeRandom(),
+      filetype: constants.WASI_FILETYPE_UNKNOWN,
+      nlink: 1n,
+      size: 0n,
+      mtim: 0n,
+      atim: 0n,
+      ctim: 0n,
+    });
+    this.addFifo(metadataPath);
+    await this.storeFifos();
+    return constants.WASI_ESUCCESS;
   }
 
   async cleanup(): Promise<void> {

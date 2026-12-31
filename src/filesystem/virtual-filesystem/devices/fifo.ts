@@ -52,7 +52,8 @@ export class FifoDescriptor
         this.ino.writer = 1;
       else
         this.ino.writer++;
-    } else if ((fs_rights_base & constants.WASI_RIGHT_FD_READ) !== 0n) {
+    }
+    if ((fs_rights_base & constants.WASI_RIGHT_FD_READ) !== 0n) {
       if (this.ino.reader === fifoPeerState.NOT_OPENED)
         this.ino.reader = 1;
       else

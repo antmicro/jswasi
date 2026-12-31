@@ -19,6 +19,7 @@ import * as constants from "../../constants.js";
 import * as vfs from "../../third_party/vfs.js";
 import { UserData, EventType, PollEvent } from "../../types.js";
 import { wasiFiletype, wasiFilestat } from "./filestat.js";
+import { createNamedFifo, isNamedFifo, openNamedFifo } from "./devices/named-fifo.js";
 
 export class VirtualFilesystem implements Filesystem {
   protected virtualFs: vfs.VirtualFS;
@@ -157,6 +158,10 @@ export class VirtualFilesystem implements Filesystem {
           index = path.length - navigated.remaining.length - 1;
         } else {
           index = -1;
+          if (isNamedFifo(navigated.target))
+            return openNamedFifo(
+              navigated.target, oflags, fs_rights_base, fs_rights_inheriting, fdflags
+            );
           if (oflags & constants.WASI_O_CREAT && oflags & constants.WASI_O_EXCL) {
             err = constants.WASI_EEXIST;
           } else if (navigated.target instanceof vfs.Directory && oflags & constants.WASI_O_CREAT) {
@@ -346,13 +351,38 @@ export class VirtualFilesystem implements Filesystem {
     return constants.WASI_ESUCCESS;
   }
 
+  // Devices exist only in the device filesystem
   async mknodat(
-    _desc: Descriptor | undefined,
-    _path: string,
-    _dev: number,
+    desc: Descriptor | undefined,
+    path: string,
+    dev: number,
     _args: Object
   ): Promise<number> {
-    return constants.WASI_EINVAL;
+    if (dev >= 0) return constants.WASI_EINVAL;
+    if (
+      desc !== undefined &&
+      !(desc instanceof VirtualFilesystemDirectoryDescriptor)
+    )
+      return constants.WASI_EINVAL;
+
+    const navigated =
+      desc === undefined
+        ? this.virtualFs._navigate(path, false)
+        : this.virtualFs._navigateFrom(
+            (desc as VirtualFilesystemDirectoryDescriptor).dir,
+            path,
+            false
+          );
+    if (navigated.target) return constants.WASI_EEXIST;
+
+    const [fifo, index] = this.virtualFs._iNodeMgr.createINode(vfs.Fifo, {
+      mode: vfs.DEFAULT_FILE_PERM,
+      uid: 0,
+      gid: 0,
+    });
+    createNamedFifo(fifo);
+    navigated.dir.addEntry(path, index);
+    return constants.WASI_ESUCCESS;
   }
 }
 
