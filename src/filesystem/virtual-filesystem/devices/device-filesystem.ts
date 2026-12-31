@@ -205,5 +205,9 @@ export async function createDeviceFilesystem(
     vfs.mkDev(major.MAJ_WEBSOCKET, 0),
   );
 
+  await devfs.symlinkat("/proc/self/fd", undefined, "fd");
+  for (const [fd, name] of ["stdin", "stdout", "stderr"].entries())
+    await devfs.symlinkat(`/proc/self/fd/${fd}`, undefined, name);
+
   return devfs;
 }

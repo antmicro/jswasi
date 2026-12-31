@@ -1,5 +1,6 @@
 import { describe, test, expect, beforeEach, afterEach } from "@jest/globals";
-import ProcessManager, { FdTable } from "../../src/process-manager";
+import ProcessManager, { DescriptorEntry, FdTable } from "../../src/process-manager";
+import { createDeviceFilesystem } from "../../src/filesystem/virtual-filesystem/devices/device-filesystem";
 import { DriverManager } from "../../src/filesystem/virtual-filesystem/devices/driver-manager";
 import { ProcFilesystem } from "../../src/filesystem/proc-filesystem/proc-filesystem";
 import { TopLevelFs } from "../../src/filesystem/top-level-fs";
@@ -157,6 +158,28 @@ describe("Test format of proc files", () => {
 
     for (const name of ["77", "x", "0x0", "-1"])
       expect((await tfs.open(`/proc/${pid}/fd/${name}`)).err).toBe(constants.WASI_ENOENT);
+  });
+
+  test("Open files should be available in /dev", async () => {
+    await tfs.createDir("/dev");
+    await tfs.addMountFs("/dev", await createDeviceFilesystem(new DriverManager(), undefined));
+    const open = (path: string, rights: bigint) =>
+      tfs.open(path, constants.WASI_LOOKUPFLAGS_SYMLINK_FOLLOW, 0, 0, rights, rights, pid);
+    const { fds } = manager.processInfos[pid];
+    fds.setFd(0, new DescriptorEntry((await open("/program", constants.WASI_RIGHTS_ALL)).desc));
+
+    const stdin = await open("/dev/stdin", constants.WASI_EXT_RIGHTS_STDIN);
+    expect(stdin.err).toBe(constants.WASI_ESUCCESS);
+    expect(stdin.desc.getPath()).toBe("/program");
+    expect((await open("/dev/fd/9", constants.WASI_EXT_RIGHTS_STDIN)).err).toBe(constants.WASI_ENOENT);
+
+    await tfs.mknodat(undefined, "/dev/pipe", -1, -1);
+    const writer = (await open("/dev/pipe", constants.WASI_EXT_RIGHTS_STDOUT)).desc;
+    fds.setFd(9, new DescriptorEntry((await open("/dev/pipe", constants.WASI_EXT_RIGHTS_STDIN)).desc));
+    const reader = await open("/dev/fd/9", constants.WASI_EXT_RIGHTS_STDIN);
+    expect(reader.err).toBe(constants.WASI_ESUCCESS);
+    await writer.write(new TextEncoder().encode("abc").buffer as ArrayBuffer);
+    expect(new TextDecoder().decode((await reader.desc.read(10)).buffer)).toBe("abc");
   });
 
   test("Symlinks inside of a path should always be followed", async () => {
