@@ -168,13 +168,18 @@ export class FdTable {
   }
 }
 
-// Signals that do nothing by default. The last three should stop the process,
-// but it is not supported.
+// Signals that do nothing by default. The last three stop the process, but only
+// if its parent does job control.
 const IGNORED_BY_DEFAULT =
   (1 << constants.WASI_SIGCHLD) |
   (1 << constants.WASI_SIGCONT) |
   (1 << constants.WASI_SIGURG) |
   (1 << constants.WASI_SIGWINCH) |
+  (1 << constants.WASI_SIGTSTP) |
+  (1 << constants.WASI_SIGTTIN) |
+  (1 << constants.WASI_SIGTTOU);
+
+const STOP_BY_DEFAULT =
   (1 << constants.WASI_SIGTSTP) |
   (1 << constants.WASI_SIGTTIN) |
   (1 << constants.WASI_SIGTTOU);
@@ -187,14 +192,18 @@ export type ExitedChild = {
   pgid: number;
   // Value passed to proc_exit or 128 + signal if the process was killed
   exitCode: number;
-  // Number of the signal that killed the process or 0 if it exited on its own
+  // Number of the signal that killed the process or 0 if it exited on its own.
+  // Number of the signal that stopped the process if it is stopped.
   signal: number;
+  // One of WASI_EXT_CHILD_*, terminated by default
+  state?: number;
 };
 
 export type WaitResult = { err: number; child?: ExitedChild };
 
 type ChildWaiter = {
   pid: number;
+  options: number;
   resolve: (result: WaitResult) => void;
 };
 
@@ -214,6 +223,12 @@ export class ProcessInfo {
   );
   // Foreground child that replaced the process, see `exec` in the spawn syscall
   public execChild: number | null = null;
+  // Called when the process is continued, null if it is not stopped
+  public continueWaiters: (() => void)[] | null = null;
+  // The syscall in progress was withdrawn only because the process was stopped
+  public shouldRestart = false;
+  // Stopping or continuing that the parent has not been told about yet
+  public stateChange: { state: number; signal: number } | null = null;
   // Stops the syscall that the process is waiting for
   public interrupt: (() => void) | null = null;
   public terminationNotifier: EventSource | null = null;
@@ -545,7 +560,7 @@ export default class ProcessManager {
     return id;
   }
 
-  private getTerminal(tty: TTY): Terminal | undefined {
+  getTerminal(tty: TTY): Terminal | undefined {
     if (tty === null) return undefined;
     const driver = this.driverManager.getDriver(tty.maj) as TerminalDriver;
     return driver?.terminals[tty.min];
@@ -595,8 +610,12 @@ export default class ProcessManager {
     const bit = 1 << signal;
 
     if (signal !== constants.WASI_SIGKILL) {
-      // Processes can not be stopped
-      if (signal === constants.WASI_SIGSTOP) return constants.WASI_ENOTSUP;
+      if (signal === constants.WASI_SIGSTOP) {
+        if (pid !== 0) this.stopProcess(process, signal);
+        return constants.WASI_ESUCCESS;
+      }
+      // It is continued even if it ignores the signal
+      if (signal === constants.WASI_SIGCONT) this.continueProcess(process);
 
       if ((process.ignoredSignals & bit) !== 0) return constants.WASI_ESUCCESS;
 
@@ -614,6 +633,15 @@ export default class ProcessManager {
         return constants.WASI_ESUCCESS;
       }
 
+      if (
+        (STOP_BY_DEFAULT & bit) !== 0 &&
+        pid !== 0 &&
+        this.hasJobControl(process.pgid)
+      ) {
+        this.stopProcess(process, signal);
+        return constants.WASI_ESUCCESS;
+      }
+
       // Like in Linux, init gets only signals that it has a handler for
       if ((IGNORED_BY_DEFAULT & bit) !== 0 || pid === 0)
         return constants.WASI_ESUCCESS;
@@ -625,20 +653,170 @@ export default class ProcessManager {
     return constants.WASI_ESUCCESS;
   }
 
+  // The process that the parent knows, see `execChild`
+  private visibleProcess(process: ProcessInfo): ProcessInfo {
+    for (;;) {
+      const parent = this.processInfos[process.parentId];
+      if (parent === undefined || parent.execChild !== process.id) return process;
+      process = parent;
+    }
+  }
+
+  // Check if there is a shell that can continue the process group. It is
+  // a parent of a process from the group that is not in the group itself and
+  // that does not get stopped by the terminal. Without it, a stopped process
+  // would hang forever.
+  private hasJobControl(pgid: number): boolean {
+    return this.processesInGroup(pgid).some((id) => {
+      const process = this.visibleProcess(this.processInfos[id]);
+      const parent = this.processInfos[process.parentId];
+      return (
+        parent !== undefined &&
+        !process.isOrphan &&
+        parent.pgid !== pgid &&
+        ((parent.caughtSignals | parent.ignoredSignals) &
+          (1 << constants.WASI_SIGTSTP)) !==
+          0
+      );
+    });
+  }
+
+  // The kernel does not reply to syscalls of a stopped process. It may still
+  // compute until the next syscall.
+  private stopProcess(process: ProcessInfo, signal: number) {
+    if (process.continueWaiters !== null) return;
+
+    process.continueWaiters = [];
+    Atomics.store(process.signalState, constants.SIGNAL_STATE_STOPPED, 1);
+    // Withdraw the syscall that is in progress so that, for instance, a stopped
+    // process does not take the input from the terminal
+    process.shouldRestart = true;
+    process.interrupt?.();
+    this.reportStateChange(process, constants.WASI_EXT_CHILD_STOPPED, signal);
+  }
+
+  private continueProcess(process: ProcessInfo) {
+    if (process.continueWaiters === null) return;
+
+    const waiters = process.continueWaiters;
+    process.continueWaiters = null;
+    Atomics.store(process.signalState, constants.SIGNAL_STATE_STOPPED, 0);
+    Atomics.notify(process.signalState, constants.SIGNAL_STATE_STOPPED);
+    this.reportStateChange(process, constants.WASI_EXT_CHILD_CONTINUED, 0);
+    waiters.forEach((resolve) => resolve());
+  }
+
+  // The program may have replaced the process, see `execChild`
+  private hasStoppedProgram(process: ProcessInfo): boolean {
+    while (process.execChild !== null)
+      process = this.processInfos[process.execChild];
+    return process.continueWaiters !== null;
+  }
+
+  isStopped(pid: number): boolean {
+    const process = this.processInfos[this.processInfos[pid]?.tgid];
+    return process !== undefined && process.continueWaiters !== null;
+  }
+
+  // Wait as long as the process is stopped. It never resolves if the process
+  // is terminated in the meantime.
+  async whenContinued(pid: number): Promise<void> {
+    while (this.isStopped(pid))
+      await new Promise<void>((resolve) => {
+        this.processInfos[this.processInfos[pid].tgid].continueWaiters.push(resolve);
+      });
+  }
+
+  private reportStateChange(process: ProcessInfo, state: number, signal: number) {
+    const child = this.visibleProcess(process);
+    const parent = this.processInfos[child.parentId];
+    if (parent === undefined || child.isOrphan) return;
+
+    child.stateChange = { state, signal };
+    const index = parent.childWaiters.findIndex(
+      ({ pid, options }) =>
+        this.takeStateChange(parent, pid, options, true) !== undefined
+    );
+    if (index !== -1) {
+      const [{ pid, options, resolve }] = parent.childWaiters.splice(index, 1);
+      resolve({
+        err: constants.WASI_ESUCCESS,
+        child: this.takeStateChange(parent, pid, options),
+      });
+    }
+    this.sendSignal(parent.id, constants.WASI_SIGCHLD);
+  }
+
+  // Get a child that was stopped or continued and that the parent asks for
+  private takeStateChange(
+    parent: ProcessInfo,
+    selector: number,
+    options: number,
+    peek: boolean = false
+  ): ExitedChild | undefined {
+    for (const id of parent.children) {
+      const process = this.processInfos[id];
+      const change = process?.stateChange;
+      if (!change || process.parentLock !== null) continue;
+
+      const option =
+        change.state === constants.WASI_EXT_CHILD_STOPPED
+          ? constants.WASI_EXT_WUNTRACED
+          : constants.WASI_EXT_WCONTINUED;
+      const child = { pid: id, pgid: process.pgid, exitCode: 0, ...change };
+      if ((options & option) === 0 || !this.isSelected(parent, selector, child))
+        continue;
+
+      if (!peek) process.stateChange = null;
+      return child;
+    }
+    return undefined;
+  }
+
+  // Stop the group of a process that reads from the terminal in the background.
+  // Returns true if the read has to be interrupted.
+  stopBackgroundReader(pid: number, terminal: Terminal): boolean {
+    const process = this.processInfos[this.processInfos[pid].tgid];
+    if (
+      terminal.foregroundGroup === null ||
+      terminal.foregroundGroup.pgid === process.pgid ||
+      (process.ignoredSignals & (1 << constants.WASI_SIGTTIN)) !== 0 ||
+      !this.hasJobControl(process.pgid)
+    )
+      return false;
+
+    for (const id of this.processesInGroup(process.pgid))
+      this.sendSignal(id, constants.WASI_SIGTTIN);
+    return this.isStopped(pid) || process.pendingSignals !== 0;
+  }
+
   // Wait for a blocking operation that a signal can interrupt. `interrupt`
-  // should make it return as soon as possible.
-  async interruptible<T>(
+  // should make it return EINTR as soon as possible. If the process was only
+  // stopped and continued, the operation starts again.
+  async interruptible<T extends { err: number }>(
     pid: number,
     operation: () => Promise<T>,
     interrupt: () => void
   ): Promise<T> {
     const process = this.processInfos[pid];
-    const promise = operation();
-    process.interrupt = interrupt;
-    try {
-      return await promise;
-    } finally {
-      process.interrupt = null;
+    for (;;) {
+      process.shouldRestart = false;
+      const promise = operation();
+      process.interrupt = interrupt;
+      let result: T;
+      try {
+        result = await promise;
+      } finally {
+        process.interrupt = null;
+      }
+
+      await this.whenContinued(pid);
+      if (
+        result.err !== constants.WASI_EINTR ||
+        !process.shouldRestart ||
+        process.pendingSignals !== 0
+      )
+        return result;
     }
   }
 
@@ -647,12 +825,14 @@ export default class ProcessManager {
   async takeSignals(pid: number, wait: boolean): Promise<number> {
     const process = this.processInfos[pid];
 
-    if (process.pendingSignals === 0 && wait)
+    while (process.pendingSignals === 0 && wait) {
       await new Promise<void>((resolve) => {
         process.interrupt = resolve;
       });
+      process.interrupt = null;
+      await this.whenContinued(pid);
+    }
 
-    process.interrupt = null;
     const pending = process.pendingSignals;
     process.pendingSignals = 0;
     return pending;
@@ -670,7 +850,8 @@ export default class ProcessManager {
   // `pid` is the ID of the child, -1 for any child, 0 for any child in the
   // process group of the parent or -pgid for any child in the given group.
   // Foreground children are not reported here, the spawn syscall itself waits
-  // for them.
+  // for them. Stopped and continued children are reported once, if `options`
+  // ask for them.
   waitForChild(
     parentId: number,
     pid: number,
@@ -686,6 +867,10 @@ export default class ProcessManager {
       return Promise.resolve({ err: constants.WASI_ESUCCESS, child });
     }
 
+    const changed = this.takeStateChange(parent, pid, options);
+    if (changed !== undefined)
+      return Promise.resolve({ err: constants.WASI_ESUCCESS, child: changed });
+
     if (!this.canWaitFor(parent, pid))
       return Promise.resolve({ err: constants.WASI_ECHILD });
 
@@ -693,7 +878,7 @@ export default class ProcessManager {
       return Promise.resolve({ err: constants.WASI_ESUCCESS });
 
     return new Promise((resolve) => {
-      parent.childWaiters.push({ pid, resolve });
+      parent.childWaiters.push({ pid, options, resolve });
     });
   }
 
@@ -826,6 +1011,11 @@ export default class ProcessManager {
         child.parentId = init.id;
         child.isOrphan = true;
         init.children.push(childId);
+        // Nobody else is going to continue it
+        if (this.hasStoppedProgram(child)) {
+          this.sendSignal(childId, constants.WASI_SIGHUP);
+          this.sendSignal(childId, constants.WASI_SIGCONT);
+        }
       } else {
         this.terminateProcess(
           childId,

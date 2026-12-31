@@ -454,7 +454,12 @@ export abstract class AbstractTermiosTerminal implements Terminal {
               );
             }
           }
-          // ignore VSUSP, VQUIT for now...
+          // Processes without a shell that can continue them ignore it
+          if (index === termios.VSUSP) {
+            for (const pid of processManager.foregroundProcesses(this))
+              processManager.sendSignal(pid, constants.WASI_SIGTSTP);
+          }
+          // ignore VQUIT for now...
         } else {
           this.pushDriverInputBuffer(char);
         }

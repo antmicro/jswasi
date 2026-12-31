@@ -871,6 +871,8 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           clear_env,
           ignored_signals,
           exec,
+          pgid,
+          foreground,
         }: {
           path: string;
           args: string[];
@@ -886,6 +888,10 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           ignored_signals?: number;
           // Optional, replace the calling process, it can't be set with background
           exec?: boolean;
+          // Optional, only with background. Process group of the program, 0 is
+          // a new one, and if it should become the foreground group.
+          pgid?: number;
+          foreground?: boolean;
         } = JSON.parse(json);
         workerConsoleLog(
           `${path} ${args} ${extended_env} ${background} ${redirects_ptr}, ${n_redirects}`,
@@ -962,6 +968,8 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
             argv0,
             ignoredSignals: ignored_signals,
             exec,
+            pgid,
+            foreground,
           } as SpawnArgs,
         ]);
 
@@ -1368,7 +1376,9 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
       }
       case "waitpid": {
         // wasi_ext_lib::waitpid needs: int pid, int exit_code, int signal
-        const outputSize = 12;
+        // Programs that wait also for stopped and continued children need one
+        // more field: int state, `signal` is the one that stopped the child
+        const outputSize = outputBuffer.byteLength < 16 ? 12 : 16;
         if (outputBuffer.byteLength < outputSize) {
           return {
             exitStatus: constants.WASI_ENOBUFS,
@@ -1379,7 +1389,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         const { pid, options }: { pid: number; options: number } =
           JSON.parse(json);
 
-        const sharedBuffer = new SharedArrayBuffer(4 + outputSize);
+        const sharedBuffer = new SharedArrayBuffer(4 + 16);
         const lck = new Int32Array(sharedBuffer, 0, 1);
         lck[0] = -1;
 
@@ -1769,14 +1779,17 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
   }
 
   // It does not call the kernel, so a program that computes for a long time can
-  // use it to check for signals. EINTR means that the program has to take them,
-  // only a program that has set signal handlers can get it.
+  // use it to check for signals and to stop if it has been told to. EINTR means
+  // that the program has to take the signals, only a program that has set
+  // signal handlers can get it.
   function sched_yield() {
-    if (
-      signalState !== undefined &&
-      Atomics.load(signalState, constants.SIGNAL_STATE_PENDING) !== 0
-    )
-      return constants.WASI_EINTR;
+    if (signalState !== undefined) {
+      // Atomics.wait is slow even if it returns at once
+      if (Atomics.load(signalState, constants.SIGNAL_STATE_STOPPED) !== 0)
+        Atomics.wait(signalState, constants.SIGNAL_STATE_STOPPED, 1);
+      if (Atomics.load(signalState, constants.SIGNAL_STATE_PENDING) !== 0)
+        return constants.WASI_EINTR;
+    }
 
     // It has to be fast, so there is no debug message
     return constants.WASI_ESUCCESS;

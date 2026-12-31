@@ -51,7 +51,7 @@ import {
 } from "./types.js";
 import ProcessManager, { DEFAULT_WORK_DIR, DescriptorEntry } from "./process-manager.js";
 import { EventSource } from "./devices.js";
-import { basename, msToNs, realpath, nsToTimerDelay } from "./utils.js";
+import { basename, msToNs, realpath, nsToTimerDelay, remainingTime } from "./utils.js";
 import { FsaFilesystem } from "./filesystem/fsa-filesystem/fsa-filesystem.js";
 
 declare global {
@@ -71,6 +71,11 @@ export default async function syscallCallback(
   const [processId, action, data] = event.data;
   const fullCommand = processManager.processInfos[processId].cmd;
   const processName = fullCommand.substr(fullCommand.lastIndexOf("/") + 1);
+
+  // A stopped process waits in its first syscall
+  if (processManager.isStopped(processId) && action !== "console")
+    await processManager.whenContinued(processId);
+  if (processManager.processInfos[processId] === undefined) return;
 
   // Let the process handle its signals before it blocks
   if (
@@ -188,7 +193,7 @@ export default async function syscallCallback(
       break;
     }
     case "spawn": {
-      const { path, args, env, sharedBuffer, background, redirects, argv0, ignoredSignals, exec } =
+      const { path, args, env, sharedBuffer, background, redirects, argv0, ignoredSignals, exec, pgid, foreground } =
         data as SpawnArgs;
       const parentLck = new Int32Array(sharedBuffer, 0, 1);
       const childPID = new Int32Array(sharedBuffer, 4, 1);
@@ -351,6 +356,13 @@ export default async function syscallCallback(
         const child = processManager.processInfos[childPID[0]];
         if (ignoredSignals !== undefined && child !== undefined)
           child.ignoredSignals = ignoredSignals;
+        if (background && child !== undefined) {
+          if (pgid !== undefined)
+            processManager.setProcessGroup(processId, child.id, pgid);
+          const terminal = processManager.getTerminal(child.tty);
+          if (foreground && terminal !== undefined)
+            terminal.foregroundGroup = { pgid: child.pgid, owner: processId };
+        }
         if (exec && !background && child !== undefined)
           processManager.processInfos[processId].execChild = child.id;
         const id = await spawned;
@@ -1066,10 +1078,16 @@ export default async function syscallCallback(
 
       let __events: PollEvent[] = [];
       let interrupt: () => void;
-      const interrupted = new Promise<void>((resolve) => {
-        interrupt = resolve;
-      });
-      const waitForEvents = () => Promise.any([interrupted, ...
+      const start = performance.now();
+      const waitForEvents = async () => {
+        const interrupted = new Promise<void>((resolve) => {
+          interrupt = resolve;
+        });
+        const elapsed = msToNs(performance.now() - start);
+        // Subscriptions of a restarted wait may still add events to the old array
+        const attempt: PollEvent[] = [];
+        __events = attempt;
+        await Promise.any([interrupted, ...
         subs.map((sub) => {
           let __subPromise;
           switch (sub.eventType) {
@@ -1083,7 +1101,9 @@ export default async function syscallCallback(
                       eventType: sub.eventType,
                       nbytes: 0n,
                     });
-                  }, nsToTimerDelay((sub.event as ClockSub).timeout));
+                  }, nsToTimerDelay(
+                    remainingTime((sub.event as ClockSub).timeout, true, elapsed)
+                  ));
                 }
               );
               break;
@@ -1123,13 +1143,18 @@ export default async function syscallCallback(
                 }
               );
           }
-          return __subPromise.then((event: PollEvent) => __events.push(event));
+          return __subPromise.then((event: PollEvent) => attempt.push(event));
         })
-      ]);
-      await processManager.interruptible(
+        ]);
+        return {
+          err:
+            attempt.length > 0 ? constants.WASI_ESUCCESS : constants.WASI_EINTR,
+        };
+      };
+      const { err } = await processManager.interruptible(
         processId,
-        waitForEvents as () => Promise<unknown>,
-        interrupt
+        waitForEvents,
+        () => interrupt()
       );
 
       const eventBufView = new DataView(eventBuf, 0);
@@ -1152,11 +1177,7 @@ export default async function syscallCallback(
       });
 
       Atomics.store(lock, 1, nOccured);
-      Atomics.store(
-        lock,
-        0,
-        nOccured > 0 ? constants.WASI_ESUCCESS : constants.WASI_EINTR
-      );
+      Atomics.store(lock, 0, err);
       Atomics.notify(lock, 0);
 
       break;
@@ -1227,6 +1248,10 @@ export default async function syscallCallback(
         const err = processManager.sendSignal(target, signalNumber);
         if (err !== constants.WASI_ESRCH) exitStatus = err;
       }
+
+      // The process might have stopped itself
+      const [caller] = event.data;
+      await processManager.whenContinued(caller);
 
       Atomics.store(lck, 0, exitStatus);
       Atomics.notify(lck, 0);
@@ -1312,7 +1337,7 @@ export default async function syscallCallback(
       const { sharedBuffer, pid, options } = data as WaitpidArgs;
 
       const lck = new Int32Array(sharedBuffer, 0, 1);
-      const result = new Int32Array(sharedBuffer, 4, 3);
+      const result = new Int32Array(sharedBuffer, 4, 4);
 
       const { err, child } = await processManager.interruptible(
         processId,
@@ -1323,6 +1348,7 @@ export default async function syscallCallback(
       result[0] = child?.pid ?? 0;
       result[1] = child?.exitCode ?? 0;
       result[2] = child?.signal ?? 0;
+      result[3] = child?.state ?? constants.WASI_EXT_CHILD_TERMINATED;
 
       Atomics.store(lck, 0, err);
       Atomics.notify(lck, 0);

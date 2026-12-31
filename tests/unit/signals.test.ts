@@ -11,7 +11,7 @@ import * as constants from "../../src/constants";
 
 const EMPTY_MODULE = Uint8Array.of(0, 0x61, 0x73, 0x6d, 1, 0, 0, 0);
 const {
-  WASI_ESUCCESS, WASI_EINTR, WASI_EINVAL, WASI_ENOTSUP, WASI_ESRCH,
+  WASI_ESUCCESS, WASI_EINTR, WASI_EINVAL, WASI_ESRCH,
   WASI_SIGINT, WASI_SIGKILL, WASI_SIGTERM, WASI_SIGCHLD, WASI_SIGSTOP, WASI_SIGUSR1, WASI_SIGWINCH,
 } = constants;
 const INIT = 0;
@@ -92,7 +92,6 @@ describe("Test default signal actions", () => {
     expect(await kill(1234, WASI_SIGTERM)).toBe(WASI_ESRCH);
     expect(await kill(1234, 0)).toBe(WASI_ESRCH);
     expect(await kill(pid, 100)).toBe(WASI_EINVAL);
-    expect(await kill(pid, WASI_SIGSTOP)).toBe(WASI_ENOTSUP);
     expect(isAlive(pid)).toBe(true);
   });
 
@@ -290,5 +289,178 @@ describe("Test exec", () => {
     for (const id of [pid, child]) manager.publishEvent(constants.WASI_EXT_EVENT_SIGINT, id);
     expect([isAlive(pid), isAlive(child)]).toEqual([true, true]);
     expect(await takeSignals(child)).toBe(bit(WASI_SIGINT));
+  });
+});
+
+describe("Test stopped processes", () => {
+  const { WASI_SIGCONT, WASI_SIGTSTP, WASI_SIGTTIN, WASI_SIGHUP } = constants;
+  const { WASI_EXT_WNOHANG, WASI_EXT_WUNTRACED, WASI_EXT_WCONTINUED } = constants;
+
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+  const wait = async (id: number, options: number) =>
+    Array.from((await syscall(INIT, "waitpid", { pid: id, options })).out);
+  const isStopped = (id: number) => manager.isStopped(id);
+
+  // Start a syscall and check later if it has returned
+  function start(id: number, name: string, args: any = {}) {
+    const call = { done: false, result: undefined as any };
+    syscall(id, name, args).then((result) => {
+      call.done = true;
+      call.result = result;
+    });
+    return call;
+  }
+
+  test("Stopped process should wait in its next syscall", async () => {
+    await kill(pid, WASI_SIGSTOP);
+    const call = start(pid, "getpid");
+    await settle();
+    expect(call.done).toBe(false);
+    expect(manager.processInfos[pid].signalState[constants.SIGNAL_STATE_STOPPED]).toBe(1);
+
+    await kill(pid, WASI_SIGCONT);
+    await settle();
+    expect(call.done).toBe(true);
+    expect(manager.processInfos[pid].signalState[constants.SIGNAL_STATE_STOPPED]).toBe(0);
+  });
+
+  test("Read in progress should start again and not lose data", async () => {
+    const { fd, desc } = await openFifo(pid, "/dev/stop", constants.WASI_RIGHTS_ALL);
+    const read = start(pid, "fd_read", { fd, len: 4 });
+    await settle();
+    await kill(pid, WASI_SIGSTOP);
+    await desc.write(Uint8Array.of(1, 2).buffer, INIT);
+    await settle();
+    expect(read.done).toBe(false);
+
+    await kill(pid, WASI_SIGCONT);
+    await settle();
+    expect(read.result.err).toBe(WASI_ESUCCESS);
+    expect(read.result.out[0]).toBe(2);
+  });
+
+  test("Caught signals should wait until the process is continued", async () => {
+    await setActions(pid, bit(WASI_SIGTERM, WASI_SIGCONT));
+    const call = start(pid, "waitpid", { pid: -1, options: 0 });
+    await kill(pid, WASI_SIGSTOP);
+    await kill(pid, WASI_SIGTERM);
+    await settle();
+    expect(isAlive(pid)).toBe(true);
+    await kill(pid, WASI_SIGCONT);
+    expect(await takeSignals(pid)).toBe(bit(WASI_SIGTERM, WASI_SIGCONT));
+    expect(call.done).toBe(true);
+  });
+
+  test("Stopped process can be killed", async () => {
+    await kill(pid, WASI_SIGSTOP);
+    await kill(pid, WASI_SIGKILL);
+    expect(await status(pid)).toMatchObject({ signal: WASI_SIGKILL });
+  });
+
+  test("Process should be able to stop itself", async () => {
+    const call = start(pid, "kill", { processId: pid, signalNumber: WASI_SIGSTOP });
+    await settle();
+    expect(call.done).toBe(false);
+    await kill(pid, WASI_SIGCONT);
+    await settle();
+    expect(call.result.err).toBe(WASI_ESUCCESS);
+  });
+
+  test("Parent should be told about stopped and continued children", async () => {
+    await setActions(INIT, bit(WASI_SIGCHLD));
+    await kill(pid, WASI_SIGSTOP);
+    expect(await takeSignals(INIT)).toBe(bit(WASI_SIGCHLD));
+    // only if it asks for it, and once
+    expect((await wait(pid, WASI_EXT_WNOHANG))[0]).toBe(0);
+    expect(await wait(pid, WASI_EXT_WUNTRACED)).toEqual(
+      [pid, 0, WASI_SIGSTOP, constants.WASI_EXT_CHILD_STOPPED]
+    );
+    expect((await wait(pid, WASI_EXT_WUNTRACED | WASI_EXT_WNOHANG))[0]).toBe(0);
+
+    await setActions(INIT, 0);
+    const call = start(INIT, "waitpid", { pid, options: WASI_EXT_WCONTINUED });
+    await settle();
+    expect(call.done).toBe(false);
+    await kill(pid, WASI_SIGCONT);
+    await settle();
+    expect(Array.from(call.result.out)).toEqual(
+      [pid, 0, 0, constants.WASI_EXT_CHILD_CONTINUED]
+    );
+  });
+
+  test("Terminal should stop only processes of shells with job control", async () => {
+    manager.setProcessGroup(INIT, pid, 0);
+    await kill(pid, WASI_SIGTSTP);
+    expect(isStopped(pid)).toBe(false);
+
+    await setActions(INIT, 0, bit(WASI_SIGTSTP));
+    const child = await spawn(pid);
+    await setActions(child, 0, 0);
+    await kill(-pid, WASI_SIGTSTP);
+    expect([pid, child].map(isStopped)).toEqual([true, true]);
+    await kill(-pid, WASI_SIGCONT);
+    expect([pid, child].map(isStopped)).toEqual([false, false]);
+
+    // the shell itself is not in a job
+    const other = await spawn(INIT);
+    await setActions(other, 0, 0);
+    await kill(other, WASI_SIGTSTP);
+    expect(isStopped(other)).toBe(false);
+  });
+
+  test("Stopped program that replaced a process should be reported", async () => {
+    const lock = new Int32Array(new SharedArrayBuffer(4));
+    const program = await spawn(pid, lock);
+    manager.processInfos[pid].execChild = program;
+    await kill(pid, WASI_SIGSTOP);
+    expect([pid, program].map(isStopped)).toEqual([false, true]);
+    expect(await wait(pid, WASI_EXT_WUNTRACED)).toEqual(
+      [pid, 0, WASI_SIGSTOP, constants.WASI_EXT_CHILD_STOPPED]
+    );
+    await kill(pid, WASI_SIGCONT);
+    expect(isStopped(program)).toBe(false);
+  });
+
+  test("Stopped children should not outlive their parent", async () => {
+    const stopped = await spawn(pid);
+    const handler = await spawn(pid);
+    const running = await spawn(pid);
+    await setActions(handler, bit(WASI_SIGHUP));
+    await kill(stopped, WASI_SIGSTOP);
+    await kill(handler, WASI_SIGSTOP);
+    await kill(pid, WASI_SIGKILL);
+    expect([stopped, handler, running].map(isAlive)).toEqual([false, true, true]);
+    expect(isStopped(handler)).toBe(false);
+  });
+
+  test("Background process should not read from the terminal", async () => {
+    const terminal = { foregroundGroup: { pgid: 0, owner: INIT } } as any;
+    manager.setProcessGroup(INIT, pid, 0);
+    expect(manager.stopBackgroundReader(pid, terminal)).toBe(false);
+
+    await setActions(INIT, 0, bit(WASI_SIGTSTP));
+    expect(manager.stopBackgroundReader(pid, terminal)).toBe(true);
+    expect(isStopped(pid)).toBe(true);
+    await kill(pid, WASI_SIGCONT);
+    await setActions(pid, 0, bit(WASI_SIGTTIN));
+    expect(manager.stopBackgroundReader(pid, terminal)).toBe(false);
+    await setActions(pid, 0, 0);
+    terminal.foregroundGroup.pgid = pid;
+    expect(manager.stopBackgroundReader(pid, terminal)).toBe(false);
+  });
+
+  test("Sleep should not start from the beginning", async () => {
+    const subs = [{
+      userdata: 1n, eventType: constants.WASI_EVENTTYPE_CLOCK, event: { timeout: 200_000_000n },
+    }];
+    const begin = performance.now();
+    const eventBuf = new SharedArrayBuffer(32);
+    const sleep = start(pid, "poll_oneoff", { subs, eventBuf });
+    setTimeout(() => kill(pid, WASI_SIGSTOP), 100);
+    setTimeout(() => kill(pid, WASI_SIGCONT), 130);
+    for (let i = 0; i < 20 && !sleep.done; i++) await settle();
+    expect(sleep.result.out[0]).toBe(1);
+    expect(performance.now() - begin).toBeGreaterThan(190);
+    expect(performance.now() - begin).toBeLessThan(290);
   });
 });

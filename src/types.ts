@@ -88,6 +88,10 @@ export type SpawnArgs = {
   ignoredSignals?: number;
   // The program replaces its parent, like after exec() in POSIX
   exec?: boolean;
+  // Process group of a background program, inherited by default, 0 is a new one
+  pgid?: number;
+  // Make the process group of a background program the foreground one
+  foreground?: boolean;
 };
 
 export type ChdirArgs = { dir: string; sharedBuffer: SharedArrayBuffer };

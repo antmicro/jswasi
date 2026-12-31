@@ -142,7 +142,8 @@ export const WASI_SIGXFSZ = 24;
 
 // Fields of the memory with signals that a process shares with the kernel
 export const SIGNAL_STATE_PENDING = 0;
-export const SIGNAL_STATE_SIZE = 1;
+export const SIGNAL_STATE_STOPPED = 1; // the process waits as long as it is 1
+export const SIGNAL_STATE_SIZE = 2;
 
 export const WASI_FILETYPE_UNKNOWN = 0;
 export const WASI_FILETYPE_BLOCK_DEVICE = 1;
@@ -266,6 +267,12 @@ export const WASI_EXT_EVENT_SIGINT = 1 << 1;
 
 // Options of the waitpid extended syscall
 export const WASI_EXT_WNOHANG = 1;
+export const WASI_EXT_WUNTRACED = 2;
+export const WASI_EXT_WCONTINUED = 8;
+// What happened to the child reported by waitpid
+export const WASI_EXT_CHILD_TERMINATED = 0;
+export const WASI_EXT_CHILD_STOPPED = 1;
+export const WASI_EXT_CHILD_CONTINUED = 2;
 
 export const WASI_EXT_REDIRECT_TYPE_READ = 0;
 export const WASI_EXT_REDIRECT_TYPE_WRITE = 1;

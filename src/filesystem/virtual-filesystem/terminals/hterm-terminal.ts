@@ -351,6 +351,9 @@ class VirtualHtermDescriptor extends AbstractVirtualDeviceDescriptor {
     len: number,
     workerId: number
   ): Promise<{ err: number; buffer: ArrayBuffer }> {
+    if (this.processManager.stopBackgroundReader(workerId, this.hterm))
+      return { err: constants.WASI_EINTR, buffer: new ArrayBuffer(0) };
+
     if (this.hterm.dataForUser() > 0) {
       return {
         err: constants.WASI_ESUCCESS,
