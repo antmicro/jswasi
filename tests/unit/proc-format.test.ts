@@ -159,6 +159,18 @@ describe("Test format of proc files", () => {
       expect((await tfs.open(`/proc/${pid}/fd/${name}`)).err).toBe(constants.WASI_ENOENT);
   });
 
+  test("Symlinks inside of a path should always be followed", async () => {
+    const open = (path: string) =>
+      tfs.open(path, 0, 0, 0, constants.WASI_RIGHTS_ALL, constants.WASI_RIGHTS_ALL, pid);
+    const comm = await open("/proc/self/comm");
+    expect(comm.err).toBe(constants.WASI_ESUCCESS);
+    expect((await comm.desc.read_str()).content).toBe("program\n");
+    expect((await tfs.readLink(undefined, "/proc/self/exe", pid)).path).toBe("/program");
+    expect((await tfs.readLink(undefined, "/proc/self", pid)).path).toBe(String(pid));
+    expect((await open("/proc/self/comm/x")).err).toBe(constants.WASI_ENOTDIR);
+    expect((await open("/program/x")).err).toBe(constants.WASI_ENOTDIR);
+  });
+
   test("Arguments and name should be available", async () => {
     expect(await read(`/proc/${pid}/cmdline`)).toBe("program\0a b\0\0");
     expect(await read(`/proc/${pid}/comm`)).toBe("program\n");
@@ -196,6 +208,17 @@ describe("Test format of proc files", () => {
     );
     expect(await statfs("/proc")).toEqual([constants.WASI_ESUCCESS, 0, 0]);
     expect((await statfs("/missing"))[0]).toBe(constants.WASI_ENOENT);
+  });
+
+  test("Only mount points inside of a filesystem should keep it busy", async () => {
+    await tfs.createDir("/p");
+    await tfs.addMountFs("/p", new VirtualFilesystem());
+    await tfs.createDir("/p/inner");
+    await tfs.addMountFs("/p/inner", new VirtualFilesystem());
+    expect(tfs.removeMount("/p")).toBe(constants.WASI_EBUSY);
+    expect(tfs.removeMount("/p/inner")).toBe(constants.WASI_ESUCCESS);
+    expect(tfs.removeMount("/p")).toBe(constants.WASI_ESUCCESS); // not /proc
+    expect(tfs.removeMount("/")).toBe(constants.WASI_EBUSY);
   });
 
   test("CPU time of all processes should be reported", async () => {

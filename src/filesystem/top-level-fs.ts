@@ -111,7 +111,9 @@ export class TopLevelFs {
         };
     }
 
-    if (dirflags & constants.WASI_LOOKUPFLAGS_SYMLINK_FOLLOW) {
+    // Only the last component of a path can be a symlink that is not followed
+    const isInside = err === constants.WASI_ENOTDIR && index !== -1;
+    if (dirflags & constants.WASI_LOOKUPFLAGS_SYMLINK_FOLLOW || isInside) {
       switch (err) {
         case constants.WASI_ESUCCESS:
         case constants.WASI_ENOTDIR: {
@@ -509,7 +511,10 @@ export class TopLevelFs {
     // TODO: check if there are descriptors from this filesystem before unmounting
     if (
       Object.keys(this.mounts).every((mountPoint) => {
-        return mountPoint === path || !mountPoint.startsWith(path);
+        return (
+          mountPoint === path ||
+          !mountPoint.startsWith(path === "/" ? path : `${path}/`)
+        );
       })
     ) {
       if (this.mounts[path]) {

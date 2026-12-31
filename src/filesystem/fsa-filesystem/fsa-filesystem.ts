@@ -390,9 +390,9 @@ export class FsaFilesystem implements Filesystem {
             );
           }
           break;
-        } else if (dirflags & constants.WASI_LOOKUPFLAGS_SYMLINK_FOLLOW) {
+        } else {
           // If some component in the middle of the path is not a directory, it might be
-          // a symlink, if symlink follow flag is set, return a descriptor to the symlink
+          // a symlink, return a descriptor to it
           const __result = await this.getHandle(
             basename(path.slice(0, index)),
             false,
