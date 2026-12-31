@@ -241,6 +241,15 @@ describe("Test format of proc files", () => {
     expect((await desc.pread(9, 999n)).buffer).toEqual(Uint8Array.of(0, 7).buffer);
   });
 
+  test("Files should not be moved to another filesystem", async () => {
+    await tfs.createDir("/tmp");
+    await tfs.addMount(undefined, "", undefined, "/tmp", "vfs", 0n, {});
+    await tfs.open("/tmp/file", 0, constants.WASI_O_CREAT);
+    expect(await tfs.move(undefined, "/tmp/file", undefined, "/file")).toBe(constants.WASI_EXDEV);
+    expect((await tfs.open("/file")).err).toBe(constants.WASI_ENOENT);
+    expect(await tfs.move(undefined, "/tmp/file", undefined, "/tmp/other")).toBe(constants.WASI_ESUCCESS);
+  });
+
   test("Size of a filesystem should be available", async () => {
     const statfs = async (path: string) => {
       const sharedBuffer = new SharedArrayBuffer(24);

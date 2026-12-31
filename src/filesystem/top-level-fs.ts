@@ -378,6 +378,9 @@ export class TopLevelFs {
     // return with error
     if (dinfo2.err !== constants.WASI_ESUCCESS) return dinfo2.err;
 
+    // Programs copy the file in this case
+    if (dinfo1.fs !== dinfo2.fs) return constants.WASI_EXDEV;
+
     const __dinfo2 = await this.getDescInfo(
       __target,
       workerId,
