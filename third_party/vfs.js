@@ -2708,6 +2708,10 @@ class Fifo extends INode {
       });
     }
 
+    // There are no message boundaries in a pipe, return as much as possible
+    if (this.isPipe() && this.messages.length > 1 && buf.byteLength - this.currentOffset < bytes)
+      return this.readMultiple(bytes);
+
     const end = Math.min(this.currentOffset + bytes, buf.byteLength);
     const chunk = buf.slice(this.currentOffset, end);
 
@@ -2722,6 +2726,32 @@ class Fifo extends INode {
     this.admitWrites();
 
     return chunk;
+  }
+
+  readMultiple(bytes) {
+    const chunk = new Uint8Array(Math.min(bytes, this.buffered));
+    let copied = 0;
+    let count = 0;
+
+    while (copied < chunk.byteLength) {
+      const buf = this.messages[count];
+      const size = Math.min(buf.byteLength - this.currentOffset, chunk.byteLength - copied);
+      chunk.set(new Uint8Array(buf, this.currentOffset, size), copied);
+      copied += size;
+
+      if (this.currentOffset + size === buf.byteLength) {
+        this.currentOffset = 0;
+        count++;
+      } else {
+        this.currentOffset += size;
+      }
+    }
+
+    this.messages.splice(0, count);
+    this.buffered -= copied;
+    this.admitWrites();
+
+    return chunk.buffer;
   }
 
   addPollSub() {
