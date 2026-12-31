@@ -37,18 +37,35 @@ export class Jswasi {
     return driver.terminals[0]?.terminal;
   }
 
-  private __printk(msg: string) {
+  // Undefined until the kernel config is known, messages wait for it
+  private quiet: boolean | undefined = undefined;
+  private waitingMessages: { msg: string; line: string }[] = [];
+
+  private setQuiet(quiet: boolean) {
+    this.quiet = quiet;
+    for (const { msg, line } of this.waitingMessages.splice(0))
+      this.__printk(msg, line);
+  }
+
+  // Print a message that is not an error
+  private __printk(msg: string, line: string = msg && formatKernelLog(msg)) {
+    if (this.quiet === undefined) this.waitingMessages.push({ msg, line });
+    else if (this.quiet) console.debug(msg);
+    else this.__printLine(msg, line);
+  }
+
+  private __printError(msg: string) {
+    this.__printLine(msg, formatKernelLog(msg));
+  }
+
+  private __printLine(msg: string, line: string) {
     const term = this.getFirstTerminal();
     if (!term) {
       console.log(msg);
       return;
     }
 
-    if (msg === "") {
-      term.io.println("");
-    } else {
-      term.io.println(formatKernelLog(msg));
-    }
+    term.io.println(line);
   }
 
   constructor() {
@@ -101,20 +118,34 @@ export class Jswasi {
     useServiceWorker: boolean = true,
     pipeStdio: boolean = false
   ): Promise<ProcessStream | undefined | void> {
+    try {
+      return await this.start(config, useServiceWorker, pipeStdio);
+    } catch (e) {
+      this.__printError(`Could not start the kernel: ${e}`);
+      throw e;
+    }
+  }
+
+  private async start(
+    config: KernelConfig | undefined,
+    useServiceWorker: boolean,
+    pipeStdio: boolean
+  ): Promise<ProcessStream | undefined | void> {
     await this.devFsPromise;
+    if (config !== undefined) this.setQuiet(config.quiet ?? false);
 
     if (!navigator.storage.getDirectory) {
-      this.__printk(
+      this.__printError(
         "Your browser doesn't support File System Access API yet."
       );
-      this.__printk("We recommend using Chrome for the time being.");
+      this.__printError("We recommend using Chrome for the time being.");
       return;
     }
 
     if (useServiceWorker) {
       this.__printk('Registering service worker');
       if (!(await initServiceWorker())) {
-        this.__printk("Service Worker registration failed");
+        this.__printError("Service Worker registration failed");
         return;
       }
     }
@@ -129,7 +160,7 @@ export class Jswasi {
         // On chromium, window.location.reload sometimes does not work.
         window.location.href = window.location.href;
       } else {
-        this.__printk("SharedArrayBuffer undefined, aborting");
+        this.__printError("SharedArrayBuffer undefined, aborting");
       }
       return;
     }
@@ -137,13 +168,14 @@ export class Jswasi {
     if (config == undefined) {
       this.__printk('Reading kernel config');
       config = await getKernelConfig(this.topLevelFs);
+      this.setQuiet(config.quiet ?? false);
     }
 
     if (
       (await mountRootfs(this.topLevelFs, config.mountConfig)) !==
       constants.WASI_ESUCCESS
     ) {
-      this.__printk("Failed to mount root filesystem");
+      this.__printError("Failed to mount root filesystem");
     }
 
     // If the init system is present in the filesystem, assume that the rootfs
@@ -167,6 +199,10 @@ export class Jswasi {
       }
 
       const rootfsTarResponse = await fetch(__rootfs);
+      if (!rootfsTarResponse.ok)
+        throw new Error(
+          `Could not download ${__rootfs}: status ${rootfsTarResponse.status}`
+        );
       const contentEncoding = rootfsTarResponse.headers.get("Content-Encoding");
       const contentType = rootfsTarResponse.headers.get("Content-Type");
       let tarStream = rootfsTarResponse.body;
@@ -177,7 +213,7 @@ export class Jswasi {
 
       let errMsg = '';
       if (err === constants.WASI_ENOTRECOVERABLE) {
-        this.__printk('Root filesystem corrupted, attempting recovery mode');
+        this.__printError('Root filesystem corrupted, attempting recovery mode');
         this.topLevelFs.removeMount("/");
 
         // If there is an error, nothing can be done
@@ -192,8 +228,8 @@ export class Jswasi {
 
       if (initErr !== constants.WASI_ESUCCESS) {
         errMsg = errMsg || 'Could not initialize rootfs. Trying to purge.';
-        this.__printk(errMsg);
-        await this.tearDown((msg: string) => this.__printk(msg));
+        this.__printError(errMsg);
+        await this.tearDown((msg: string) => this.__printError(msg));
         return;
       }
 
@@ -225,7 +261,7 @@ export class Jswasi {
 
     let res = await this.topLevelFs.open("/");
     if (res.err) {
-      this.__printk("Could not open root file descriptor for the init system");
+      this.__printError("Could not open root file descriptor for the init system");
       return;
     }
 
@@ -242,7 +278,7 @@ export class Jswasi {
     if (pipeStdio) {
       const result = await createStdioFifos(this.topLevelFs, "/dev/init");
       if (!result.ok) {
-        this.__printk("Could not create stdio of the init system");
+        this.__printError("Could not create stdio of the init system");
         return;
       }
       stdio = result.value;
@@ -262,7 +298,7 @@ export class Jswasi {
       if (err === constants.WASI_ESUCCESS) {
         for (const fd of [0, 1, 2]) fds[fd] = new DescriptorEntry(desc);
       } else {
-        this.__printk(`Could not open the console ${config.console}`);
+        this.__printError(`Could not open the console ${config.console}`);
       }
     }
 
@@ -270,7 +306,7 @@ export class Jswasi {
       this.processManager.setInitPid(config.initPid);
 
     this.__printk('Starting init');
-    await this.processManager.spawnProcess(
+    const pid = await this.processManager.spawnProcess(
       null, // parent_id
       null, // parent_lock
       config.init,
@@ -282,6 +318,11 @@ export class Jswasi {
       tty,
       true
     );
+    // An error code is returned if the program can not be loaded
+    if (pid !== this.processManager.initPid) {
+      this.__printError(`Could not start ${config.init}: error ${pid}`);
+      return;
+    }
 
     if (stdio)
       return { ...stdio.kernel, pid: this.processManager.initPid };
@@ -289,7 +330,7 @@ export class Jswasi {
 
   // setup filesystem
   private async initFs(fs: TopLevelFs, tar: ArrayBuffer) : Promise<number> {
-    const term = this.getFirstTerminal();
+    const term = this.quiet ? undefined : this.getFirstTerminal();
 
     this.__printk("Extracting rootfs");
     const untared = await untar(tar);
@@ -343,7 +384,7 @@ export class Jswasi {
     const err = await finishWrites();
     if (err !== constants.WASI_ESUCCESS) return err;
     printProgress(untared.length, true);
-    this.__printk("");
+    if (term) term.io.println("");
     return constants.WASI_ESUCCESS;
   }
 }
@@ -451,6 +492,8 @@ type KernelConfig = {
   // Device used as stdin, stdout and stderr of the init system. By default
   // it has to open them on its own.
   console?: string;
+  // Print only errors, other messages of the kernel go to the browser console
+  quiet?: boolean;
   rootfs: string;
   mountConfig: MountConfig;
 };
