@@ -39,6 +39,7 @@ import {
   MountArgs,
   KillArgs,
   WaitpidArgs,
+  FilestatSetSizeArgs,
   SetpgidArgs,
   GetpgidArgs,
   IoctlArgs,
@@ -92,7 +93,7 @@ type WASICallbacks = {
   ) => number;
   fd_close: (fd: number) => number;
   fd_datasync: any;
-  fd_filestat_set_size: any;
+  fd_filestat_set_size: (fd: number, size: bigint) => number;
   fd_sync: any;
   fd_advise: any;
   fd_allocate: any;
@@ -113,7 +114,13 @@ type WASICallbacks = {
     fst_flags: number,
   ) => number;
   fd_advice: any;
-  fd_pwrite: any;
+  fd_pwrite: (
+    fd: number,
+    iovs: ptr,
+    iovsLen: number,
+    offset: bigint,
+    nWritten: ptr,
+  ) => number;
   fd_renumber: any;
 
   path_filestat_set_times: (
@@ -371,8 +378,14 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     return constants.WASI_ESUCCESS;
   }
 
-  function fd_write(fd: number, iovs: ptr, iovsLen: number, nWritten: ptr) {
-    workerConsoleLog(`fd_write(${fd}, ${iovs}, ${iovsLen}, ${nWritten})`);
+  function writeFromBuffers(
+    syscall: "fd_write" | "fd_pwrite",
+    fd: number,
+    iovs: ptr,
+    iovsLen: number,
+    offset: bigint | undefined,
+    nWritten: ptr,
+  ): number {
     const view = new DataView(memory.buffer);
 
     let writeLen = 0;
@@ -397,27 +410,47 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     lck[0] = -1;
 
     const writeBuf = new Uint8Array(sharedBuffer, 8, writeLen);
-    let offset = 0;
+    let copied = 0;
     for (const content of contents) {
-      writeBuf.set(content, offset);
-      offset += content.byteLength;
+      writeBuf.set(content, copied);
+      copied += content.byteLength;
     }
 
     sendToKernel([
-      "fd_write",
-      { sharedBuffer, fd, size: writeLen } as FdWriteArgs,
+      syscall,
+      { sharedBuffer, fd, size: writeLen, offset } as FdWriteArgs,
     ]);
 
     Atomics.wait(lck, 0, -1);
 
     const err = Atomics.load(lck, 0);
     if (err === 0) {
-      workerConsoleLog(`fd_write written ${written} bytes.`);
+      workerConsoleLog(`${syscall} written ${written} bytes.`);
       view.setUint32(nWritten, written[0], true);
     } else {
-      workerConsoleLog(`fd_write returned ${err}.`);
+      workerConsoleLog(`${syscall} returned ${err}.`);
     }
     return err;
+  }
+
+  function fd_write(fd: number, iovs: ptr, iovsLen: number, nWritten: ptr) {
+    workerConsoleLog(`fd_write(${fd}, ${iovs}, ${iovsLen}, ${nWritten})`);
+
+    return writeFromBuffers("fd_write", fd, iovs, iovsLen, undefined, nWritten);
+  }
+
+  function fd_pwrite(
+    fd: number,
+    iovs: ptr,
+    iovsLen: number,
+    offset: bigint,
+    nWritten: ptr,
+  ) {
+    workerConsoleLog(
+      `fd_pwrite(${fd}, ${iovs}, ${iovsLen}, ${offset}, ${nWritten})`,
+    );
+
+    return writeFromBuffers("fd_pwrite", fd, iovs, iovsLen, offset, nWritten);
   }
 
   function proc_exit(exitCode: number) {
@@ -1719,8 +1752,20 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     return placeholder();
   }
 
-  function fd_filestat_set_size() {
-    return placeholder();
+  function fd_filestat_set_size(fd: number, size: bigint) {
+    workerConsoleLog(`fd_filestat_set_size(${fd}, ${size})`);
+
+    const sharedBuffer = new SharedArrayBuffer(4);
+    const lck = new Int32Array(sharedBuffer, 0, 1);
+    lck[0] = -1;
+
+    sendToKernel([
+      "fd_filestat_set_size",
+      { sharedBuffer, fd, size } as FilestatSetSizeArgs,
+    ]);
+    Atomics.wait(lck, 0, -1);
+
+    return Atomics.load(lck, 0);
   }
 
   function fd_sync() {
@@ -1972,10 +2017,6 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     workerConsoleLog(`fd_fdstat_set_flags returned error: ${err}`);
 
     return err;
-  }
-
-  function fd_pwrite() {
-    return placeholder();
   }
 
   function fd_renumber(fd: number, newFd: number) {

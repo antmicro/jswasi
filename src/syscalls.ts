@@ -31,6 +31,7 @@ import {
   CleanInodesArgs,
   KillArgs,
   WaitpidArgs,
+  FilestatSetSizeArgs,
   SetpgidArgs,
   GetpgidArgs,
   IoctlArgs,
@@ -483,8 +484,9 @@ export default async function syscallCallback(
       break;
     }
 
+    case "fd_pwrite":
     case "fd_write": {
-      const { sharedBuffer, fd, size } = data as FdWriteArgs;
+      const { sharedBuffer, fd, size, offset } = data as FdWriteArgs;
 
       const lck = new Int32Array(sharedBuffer, 0, 1);
       const written = new Int32Array(sharedBuffer, 4, 1);
@@ -504,12 +506,17 @@ export default async function syscallCallback(
           0n
         ) {
           err = constants.WASI_EACCES;
+        } else if (offset < 0n) {
+          err = constants.WASI_EINVAL;
         } else {
           // Descriptors may keep the data, so it has to be copied
           const writeBuffer = new Uint8Array(size);
           writeBuffer.set(new Uint8Array(sharedBuffer, 8, size));
 
-          const __res = await fds.getDesc(fd).write(writeBuffer.buffer);
+          const __res =
+            offset === undefined
+              ? await fds.getDesc(fd).write(writeBuffer.buffer)
+              : await fds.getDesc(fd).pwrite(writeBuffer.buffer, offset);
           err = __res.err;
           written[0] = Number(__res.written);
         }
@@ -1193,6 +1200,30 @@ export default async function syscallCallback(
       }
 
       Atomics.store(lck, 0, exitStatus);
+      Atomics.notify(lck, 0);
+      break;
+    }
+    case "fd_filestat_set_size": {
+      const { sharedBuffer, fd, size } = data as FilestatSetSizeArgs;
+      const lck = new Int32Array(sharedBuffer, 0, 1);
+
+      const desc = processManager.processInfos[processId].fds.getDesc(fd);
+
+      let err;
+      if (desc === undefined) {
+        err = constants.WASI_EBADF;
+      } else {
+        const { fs_filetype, fs_rights_base } = desc.getFdstat();
+        if (
+          size < 0n ||
+          fs_filetype !== constants.WASI_FILETYPE_REGULAR_FILE ||
+          (fs_rights_base & constants.WASI_RIGHT_FD_WRITE) === 0n
+        )
+          err = constants.WASI_EINVAL;
+        else err = await desc.truncate(size);
+      }
+
+      Atomics.store(lck, 0, err);
       Atomics.notify(lck, 0);
       break;
     }

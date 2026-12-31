@@ -200,11 +200,10 @@ export class FsaFileDescriptor
     if (err !== constants.WASI_ESUCCESS) {
       return { err, buffer: undefined };
     }
-    const size = BigInt((await this.__getFile()).file?.size);
-    const end = size < pos + BigInt(len) ? size : this.cursor + BigInt(len);
+    const start = Number(pos);
     return {
       err: constants.WASI_ESUCCESS,
-      buffer: await file.slice(Number(pos), Number(end)).arrayBuffer(),
+      buffer: await file.slice(start, start + len).arrayBuffer(),
     };
   }
 
@@ -286,7 +285,8 @@ export class FsaFileDescriptor
       return constants.WASI_EINVAL;
     }
     await this.flush();
-    this.cursor = 0n;
+    // Get the file again next time, this one has the old contents
+    this.file = undefined;
     return constants.WASI_ESUCCESS;
   }
 

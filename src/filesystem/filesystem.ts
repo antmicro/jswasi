@@ -492,7 +492,7 @@ export abstract class AbstractDeviceDescriptor extends AbstractDescriptor {
     _len: number,
     _pos: bigint
   ): Promise<{ err: number; buffer: ArrayBuffer }> {
-    return { err: constants.WASI_EBADF, buffer: undefined };
+    return { err: constants.WASI_ESPIPE, buffer: undefined };
   }
 
   async arrayBuffer(): Promise<{ err: number; buffer: ArrayBuffer }> {
@@ -507,7 +507,7 @@ export abstract class AbstractDeviceDescriptor extends AbstractDescriptor {
     _buffer: ArrayBuffer,
     _offset: bigint
   ): Promise<{ err: number; written: bigint }> {
-    return { err: constants.WASI_EBADF, written: -1n };
+    return { err: constants.WASI_ESPIPE, written: -1n };
   }
 
   async seek(

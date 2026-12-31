@@ -2332,19 +2332,27 @@ class File extends INode {
       data = concat(data, buffer);
       bytesWritten = buffer.byteLength;
     } else {
-      position = data.byteLength < position ? data.byteLength : position;
-      const overwrittenLength = data.byteLength - position;
-      const extendedLength = buffer.byteLength - overwrittenLength;
-      if (extendedLength > 0) {
-        data = realloc(data, data.byteLength + extendedLength);
+      // If the position is past the end of the file, the gap is filled with zeros
+      const end = position + buffer.byteLength;
+      if (buffer.byteLength > 0 && end > data.byteLength) {
+        data = realloc(data, end);
       }
       bytesWritten = buffer.byteLength;
       let view8 = new Uint8Array(data);
-      view8.set(new Uint8Array(buffer), position);
+      if (buffer.byteLength > 0) view8.set(new Uint8Array(buffer), position);
     }
     this._data = data;
     this._metadata.size = this._data.byteLength;
     return bytesWritten;
+  }
+
+  /**
+   * Changes the size of the file, new space is filled with zeros.
+   */
+  truncate(size) {
+    // The buffer may be not resizable, for instance if the file is empty
+    this._data = size < this._data.byteLength ? this._data.slice(0, size) : realloc(this._data, size);
+    this._metadata.size = size;
   }
 
   /**

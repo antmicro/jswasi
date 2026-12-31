@@ -17,6 +17,8 @@ export type FdWriteArgs = {
   sharedBuffer: SharedArrayBuffer;
   fd: number;
   size: number;
+  // undefined for fd_write, it uses the cursor of the descriptor
+  offset?: bigint;
 };
 
 export type FdCloseArgs = { sharedBuffer: SharedArrayBuffer; fd: number };
@@ -201,6 +203,12 @@ export type AttachSigIntArgs = {
 
 export type CleanInodesArgs = {
   sharedBuffer: SharedArrayBuffer;
+};
+
+export type FilestatSetSizeArgs = {
+  sharedBuffer: SharedArrayBuffer;
+  fd: number;
+  size: bigint;
 };
 
 export type SetpgidArgs = {
