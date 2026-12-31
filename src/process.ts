@@ -1,5 +1,6 @@
 /* eslint-disable camelcase */
 import * as constants from "./constants.js";
+import { instantiate } from "./instantiate.js";
 import * as utils from "./utils.js";
 import { LookupFlags } from "./filesystem/filesystem.js";
 import {
@@ -2464,7 +2465,7 @@ function WASIThreads(): WASIThreadsCallbacks {
 async function startThread(module: WebAssembly.Module, moduleImports: WASIModuleImports) {
   moduleImports.env = { memory };
   workerConsoleLog(`WebAssembly.instantiate thread`);
-  const instance = await WebAssembly.instantiate(module, moduleImports);
+  const instance = await instantiate(module, moduleImports);
 
   // @ts-ignore
   instance.exports.wasi_thread_start(myself, threadStartArgs);
@@ -2524,7 +2525,7 @@ async function importWasmModule(
 
   workerConsoleLog("WebAssembly.instantiate");
 
-  instance = await WebAssembly.instantiate(module, moduleImports);
+  instance = await instantiate(module, moduleImports);
   if (!memoryInfo?.isShared)
     memory = instance.exports["memory"] as WebAssembly.Memory;
 
