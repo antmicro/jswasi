@@ -171,12 +171,12 @@ export default async function syscallCallback(
       break;
     }
     case "spawn": {
-      const { path, args, env, sharedBuffer, background, redirects } =
+      const { path, args, env, sharedBuffer, background, redirects, argv0 } =
         data as SpawnArgs;
       const parentLck = new Int32Array(sharedBuffer, 0, 1);
       const childPID = new Int32Array(sharedBuffer, 4, 1);
       childPID[0] = -1;
-      args.splice(0, 0, path.split("/").pop());
+      args.splice(0, 0, argv0 ?? path.split("/").pop());
 
       let exit_staus = constants.EXIT_SUCCESS;
 

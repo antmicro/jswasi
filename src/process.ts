@@ -864,6 +864,8 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           redirects_ptr,
           n_redirects,
           background,
+          argv0,
+          clear_env,
         }: {
           path: string;
           args: string[];
@@ -871,6 +873,10 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           background: boolean;
           redirects_ptr: number;
           n_redirects: number;
+          // Optional, first argument of the program
+          argv0?: string;
+          // Optional, do not inherit the environment, use only extended_env
+          clear_env?: boolean;
         } = JSON.parse(json);
         workerConsoleLog(
           `${path} ${args} ${extended_env} ${background} ${redirects_ptr}, ${n_redirects}`,
@@ -940,10 +946,11 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           {
             path,
             args,
-            env: { ...env, ...extended_env },
+            env: clear_env ? extended_env : { ...env, ...extended_env },
             sharedBuffer,
             background,
             redirects: redirects,
+            argv0,
           } as SpawnArgs,
         ]);
 

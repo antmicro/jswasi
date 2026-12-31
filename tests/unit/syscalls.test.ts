@@ -170,3 +170,23 @@ describe("Test ioctl", () => {
     expect(setMode).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("Test spawn", () => {
+  const spawn = async (options: any) => {
+    DummyWorker.messages = [];
+    await syscall("spawn", {
+      path: "/program", args: ["a", "b"], env: {}, background: true, redirects: [], ...options,
+    });
+    const [message] = DummyWorker.messages;
+    return message[3];
+  };
+
+  test("argv[0] should be the name of the program by default", async () => {
+    expect(await spawn({})).toEqual(["program", "a", "b"]);
+  });
+
+  test("argv[0] should be configurable", async () => {
+    expect(await spawn({ argv0: "-sh" })).toEqual(["-sh", "a", "b"]);
+    expect(await spawn({ argv0: "" })).toEqual(["", "a", "b"]);
+  });
+});

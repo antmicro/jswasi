@@ -82,6 +82,8 @@ export type SpawnArgs = {
   sharedBuffer: SharedArrayBuffer;
   background: boolean;
   redirects: Redirect[];
+  // Name of the program from its path is used by default
+  argv0?: string;
 };
 
 export type ChdirArgs = { dir: string; sharedBuffer: SharedArrayBuffer };
