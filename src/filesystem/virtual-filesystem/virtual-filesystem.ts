@@ -21,6 +21,11 @@ import { UserData, EventType, PollEvent } from "../../types.js";
 import { wasiFiletype, wasiFilestat } from "./filestat.js";
 import { createNamedFifo, isNamedFifo, openNamedFifo } from "./devices/named-fifo.js";
 
+// The file is not registered as open, so its memory is released when it is
+// deleted and no descriptor has it
+const openFile = (iNode: vfs.File | vfs.Symlink): vfs.FileDescriptor =>
+  new vfs.FileDescriptor(iNode, vfs.constants.O_RDWR);
+
 export class VirtualFilesystem implements Filesystem {
   protected virtualFs: vfs.VirtualFS;
 
@@ -188,10 +193,7 @@ export class VirtualFilesystem implements Filesystem {
               fdflags,
               fs_rights_base,
               fs_rights_inheriting,
-              this.virtualFs._fdMgr.createFd(
-                navigated.target,
-                vfs.constants.O_RDWR
-              )[0]
+              openFile(navigated.target)
             );
           } else {
             desc = new VirtualFilesystemDirectoryDescriptor(
@@ -216,10 +218,6 @@ export class VirtualFilesystem implements Filesystem {
           gid: 0,
         });
         navigated.dir.addEntry(navigated.name, index);
-        const [__desc, _] = this.virtualFs._fdMgr.createFd(
-          target,
-          vfs.constants.O_RDWR
-        );
         return {
           err: constants.WASI_ESUCCESS,
           index: -1,
@@ -227,7 +225,7 @@ export class VirtualFilesystem implements Filesystem {
             fdflags,
             fs_rights_base,
             fs_rights_inheriting,
-            __desc
+            openFile(target)
           ),
         };
       } else {

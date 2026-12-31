@@ -227,6 +227,20 @@ describe("Test format of proc files", () => {
     delete (performance as any).memory;
   });
 
+  test("Memory of deleted files should be released", async () => {
+    const { used } = manager.getMemory();
+    const { desc } = await tfs.open("/data", 0, constants.WASI_O_CREAT);
+    await desc.write(new ArrayBuffer(1000));
+    await tfs.open("/data");
+    expect(manager.getMemory().used).toBe(used + 1000);
+
+    expect(await tfs.removeEntry("/data", false)).toBe(constants.WASI_ESUCCESS);
+    expect(manager.getMemory().used).toBe(used);
+    // Programs can use an open file after it is deleted
+    await desc.pwrite(Uint8Array.of(7).buffer, 1000n);
+    expect((await desc.pread(9, 999n)).buffer).toEqual(Uint8Array.of(0, 7).buffer);
+  });
+
   test("Size of a filesystem should be available", async () => {
     const statfs = async (path: string) => {
       const sharedBuffer = new SharedArrayBuffer(24);
