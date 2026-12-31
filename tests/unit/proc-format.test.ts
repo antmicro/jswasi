@@ -265,6 +265,8 @@ describe("Test format of proc files", () => {
     expect(cpuinfo.match(/^processor\t: \d$/gm)).toEqual(
       ["processor\t: 0", "processor\t: 1", "processor\t: 2"]
     );
+    const stat = await read("/proc/stat");
+    expect(stat.match(/^cpu\d (\d+ ){9}\d+$/gm)).toHaveLength(3);
     if (original) Object.defineProperty(globals, "navigator", original);
     else delete globals.navigator;
   });

@@ -293,15 +293,18 @@ function getSystemTimes(): { cpus: number; user: number; idle: number } {
 
 class SystemStatFile extends AbstractProcFile {
   read(): string {
-    const { user, idle } = getSystemTimes();
+    const { cpus, user, idle } = getSystemTimes();
     const infos = Object.values(processManager.processInfos);
     const running = infos.filter((info) => getState(info) === "R").length;
     const blocked = 0;
 
     // user, nice, system, idle, iowait, irq, softirq, steal, guest, guest_nice.
-    // It is not known which processor runs a process.
+    const times = (name: string, share: number) =>
+      `${name} ${Math.round(user / share)} 0 0 ${Math.round(idle / share)} 0 0 0 0 0 0\n`;
+    // It is not known which processor runs a process, so each has an equal share
     return (
-      `cpu  ${user} 0 0 ${idle} 0 0 0 0 0 0\n` +
+      times("cpu ", 1) +
+      Array.from({ length: cpus }, (_, i) => times(`cpu${i}`, cpus)).join("") +
       `ctxt 0\n` +
       `btime ${Math.floor(performance.timeOrigin / 1000)}\n` +
       `processes ${processManager.nextProcessId}\n` +
