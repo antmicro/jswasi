@@ -222,3 +222,16 @@ test("exec should close the descriptors of the replaced process", async () => {
   expect(close).toHaveBeenCalled();
   expect(Object.keys(manager.processInfos[0].fds.fdt)).toEqual([]);
 });
+
+test("path_link should fail", async () => {
+  const fd = await open("/");
+  const link = { oldPath: "program", newFd: fd, newPath: "link" };
+  expect((await syscall("path_link", { oldFd: fd, ...link })).err).toBe(constants.WASI_EPERM);
+  expect((await syscall("path_link", { oldFd: 99, ...link })).err).toBe(WASI_EBADF);
+});
+
+test("Files should not be created in a missing directory", async () => {
+  const create = async (path: string) => (await tfs.open(path, 0, constants.WASI_O_CREAT)).err;
+  expect(await create("/missing/file")).toBe(constants.WASI_ENOENT);
+  expect((await tfs.open("/missing")).err).toBe(constants.WASI_ENOENT);
+});

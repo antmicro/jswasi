@@ -478,22 +478,15 @@ async function handleSyscall(
     }
 
     case "path_link": {
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
       const { sharedBuffer, oldFd } = data as PathLinkArgs;
       const lck = new Int32Array(sharedBuffer, 0, 1);
 
-      let err;
+      // No filesystem has hard links. Programs then rename or copy the file.
       const { fds } = processManager.processInfos[processId];
-      if (fds.getDesc(oldFd) !== undefined) {
-        const arr = new TextEncoder().encode("hard links are not supported\n");
-        err = (
-          await fds
-            .getDesc(constants.WASI_FD_STDERR)
-            .write(arr.buffer as ArrayBuffer)
-        ).err;
-      } else {
-        err = constants.WASI_EBADF;
-      }
+      const err =
+        fds.getDesc(oldFd) !== undefined
+          ? constants.WASI_EPERM
+          : constants.WASI_EBADF;
 
       Atomics.store(lck, 0, err);
       Atomics.notify(lck, 0);

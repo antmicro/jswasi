@@ -210,7 +210,7 @@ export class VirtualFilesystem implements Filesystem {
           }
         }
         return { err, index, desc };
-      } else if (oflags & constants.WASI_O_CREAT) {
+      } else if (oflags & constants.WASI_O_CREAT && !navigated.remaining) {
         let [target, index] = this.virtualFs._iNodeMgr.createINode(vfs.File, {
           mode: vfs.DEFAULT_FILE_PERM,
           uid: 0,
