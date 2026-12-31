@@ -48,6 +48,7 @@ import {
   MountArgs,
   UmountArgs,
   MknodArgs,
+  SocketArgs,
   UnameArgs,
   StatfsArgs,
   UnameNameType,
@@ -56,6 +57,7 @@ import {
 import ProcessManager, { DEFAULT_WORK_DIR, DescriptorEntry, FdTable } from "./process-manager.js";
 import { EventSource } from "./devices.js";
 import { TerminalDescriptor } from "./filesystem/virtual-filesystem/terminals/terminal-descriptor.js";
+import { socketCall } from "./filesystem/virtual-filesystem/devices/socket.js";
 import { basename, msToNs, realpath, nsToTimerDelay, remainingTime } from "./utils.js";
 import { FsaFilesystem } from "./filesystem/fsa-filesystem/fsa-filesystem.js";
 
@@ -1521,6 +1523,17 @@ async function handleSyscall(
       const lck = new Int32Array(sharedBuffer, 0, 1);
 
       Atomics.store(lck, 0, processManager.filesystem.removeMount(path));
+      Atomics.notify(lck, 0);
+      break;
+    }
+    case "socket": {
+      const args = data as SocketArgs;
+      const lck = new Int32Array(args.sharedBuffer, 0, 1);
+      const { err, result } = await socketCall(processManager, processId, args);
+
+      // The process can be terminated while it waits
+      new Int32Array(args.sharedBuffer, 4).set(result ?? []);
+      Atomics.store(lck, 0, err);
       Atomics.notify(lck, 0);
       break;
     }

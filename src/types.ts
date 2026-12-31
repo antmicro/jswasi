@@ -312,6 +312,29 @@ export type UmountArgs = {
   path: string;
 };
 
+// The result is one or more numbers, depending on `op`
+export type SocketArgs = {
+  sharedBuffer: SharedArrayBuffer;
+  // `socket` and `pair` return new descriptors, `accept` a descriptor,
+  // `take_fds` the number of received descriptors and the descriptors
+  op:
+    | "socket"
+    | "pair"
+    | "bind"
+    | "listen"
+    | "connect"
+    | "accept"
+    | "shutdown"
+    | "pass_fds"
+    | "take_fds";
+  fd: number;
+  path?: string;
+  // Descriptors for `pass_fds`
+  fds?: number[];
+  // Directions for `shutdown`: 1 is reading, 2 is writing
+  how?: number;
+};
+
 export type MknodArgs = {
   sharedBuffer: SharedArrayBuffer;
   path: string;

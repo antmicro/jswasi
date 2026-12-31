@@ -55,6 +55,7 @@ import {
   FdFdstatSetFlagsArgs,
   UmountArgs,
   MknodArgs,
+  SocketArgs,
   UnameArgs,
   StatfsArgs,
   ThreadSpawnArgs,
@@ -1670,6 +1671,25 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         return {
           exitStatus,
           outputSize: 0,
+        };
+      }
+      case "socket": {
+        const args: Omit<SocketArgs, "sharedBuffer"> = JSON.parse(json);
+        const size = outputBuffer.byteLength & ~3;
+
+        workerConsoleLog(`socket(${json})`);
+
+        const sharedBuffer = new SharedArrayBuffer(4 + size);
+        const lck = new Int32Array(sharedBuffer, 0, 1);
+        lck[0] = -1;
+
+        sendToKernel(["socket", { ...args, sharedBuffer } as SocketArgs]);
+        Atomics.wait(lck, 0, -1);
+
+        outputBuffer.set(new Uint8Array(sharedBuffer, 4, size), 0);
+        return {
+          exitStatus: Atomics.load(lck, 0),
+          outputSize: size,
         };
       }
       case "mknod": {
