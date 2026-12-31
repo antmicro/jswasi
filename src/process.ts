@@ -376,6 +376,8 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     const view = new DataView(memory.buffer);
 
     let writeLen = 0;
+    // Views of the memory must not be sent to the kernel, it would copy the
+    // whole memory of the process with each of them
     const contents: Uint8Array[] = [];
 
     for (let i = 0; i < iovsLen; i += 1) {
@@ -394,9 +396,16 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     const written = new Int32Array(sharedBuffer, 4, 1);
     lck[0] = -1;
 
+    const writeBuf = new Uint8Array(sharedBuffer, 8, writeLen);
+    let offset = 0;
+    for (const content of contents) {
+      writeBuf.set(content, offset);
+      offset += content.byteLength;
+    }
+
     sendToKernel([
       "fd_write",
-      { sharedBuffer, fd, contents, size: writeLen } as FdWriteArgs,
+      { sharedBuffer, fd, size: writeLen } as FdWriteArgs,
     ]);
 
     Atomics.wait(lck, 0, -1);

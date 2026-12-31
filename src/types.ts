@@ -16,7 +16,6 @@ export type FdFdstatGetArgs = { sharedBuffer: SharedArrayBuffer; fd: number };
 export type FdWriteArgs = {
   sharedBuffer: SharedArrayBuffer;
   fd: number;
-  contents: Uint8Array[];
   size: number;
 };
 

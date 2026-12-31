@@ -484,7 +484,7 @@ export default async function syscallCallback(
     }
 
     case "fd_write": {
-      const { sharedBuffer, fd, contents, size } = data as FdWriteArgs;
+      const { sharedBuffer, fd, size } = data as FdWriteArgs;
 
       const lck = new Int32Array(sharedBuffer, 0, 1);
       const written = new Int32Array(sharedBuffer, 4, 1);
@@ -505,13 +505,9 @@ export default async function syscallCallback(
         ) {
           err = constants.WASI_EACCES;
         } else {
+          // Descriptors may keep the data, so it has to be copied
           const writeBuffer = new Uint8Array(size);
-
-          let offset = 0;
-          for (const content of contents) {
-            writeBuffer.set(content, offset);
-            offset += content.byteLength;
-          }
+          writeBuffer.set(new Uint8Array(sharedBuffer, 8, size));
 
           const __res = await fds.getDesc(fd).write(writeBuffer.buffer);
           err = __res.err;
