@@ -1,7 +1,7 @@
 import { DeviceDriver } from "../devices/driver-manager.js";
 import * as termios from "./termios.js";
 import { PollSub } from "../../filesystem.js";
-import ProcessManager from "../../../process-manager.js";
+import ProcessManager, { TTY } from "../../../process-manager.js";
 import * as constants from "../../../constants.js";
 
 // Ioctl magic numbers for terminal devices
@@ -136,6 +136,8 @@ export type BufferRequest = {
 // device driver. One Terminal implementator instance is assigned to
 // one minor number
 export interface Terminal {
+  // Number of the device
+  tty: TTY;
   foregroundPid: number | null;
   // Process group set with TIOCSPGRP and the process that set it. As long as
   // it is null, only the process with foregroundPid is in the foreground.
@@ -153,6 +155,9 @@ export interface Terminal {
 
   // obtain data that are exposed to user
   readToUser(len: number): ArrayBuffer;
+
+  // called when the leader of the session terminates
+  sessionEnded(processManager: ProcessManager): void;
 
   // process data from user and send to terminal
   sendTerminalOutput(data: String): String;
@@ -285,6 +290,7 @@ export class TerminalBuffer {
 }
 
 export abstract class AbstractTermiosTerminal implements Terminal {
+  public tty: TTY = null;
   public foregroundPid: number | null;
   public foregroundGroup: { pgid: number; owner: number } | null = null;
   public bufRequestQueue: BufferRequest[];
@@ -310,13 +316,57 @@ export abstract class AbstractTermiosTerminal implements Terminal {
   protected abstract printTerminal(data: string): void;
 
   // move cursor `n` positions right, both on screen and buffer
-  protected abstract moveCursorRight(shift: number): void;
+  protected moveCursorRight(shift: number): void {
+    let __shift =
+      shift >= this.driverBuffer.length - this.driverBufferCursor
+        ? this.driverBuffer.length - this.driverBufferCursor
+        : shift;
+
+    if (__shift === 0) return;
+
+    if ((this.termios.lFlag & termios.ECHO) !== 0) {
+      // CSI Ps C  Cursor Forward Ps Times (default = 1) (CUF)
+      this.printTerminal(`\x1b[${__shift}C`);
+    }
+    this.driverBufferCursor += __shift;
+  }
 
   // move cursor `n` positions left, both on screen and buffer
-  protected abstract moveCursorLeft(shift: number): void;
+  protected moveCursorLeft(shift: number): void {
+    let __shift =
+      shift >= this.driverBufferCursor ? this.driverBufferCursor : shift;
+
+    if (__shift === 0) return;
+
+    if ((this.termios.lFlag & termios.ECHO) !== 0) {
+      // CSI Ps D  Cursor Backward Ps Times (default = 1) (CUB)
+      this.printTerminal(`\x1b[${__shift}D`);
+    }
+    this.driverBufferCursor -= __shift;
+  }
 
   // remove `n` chars to left, both on screen and buffer
-  protected abstract removeFromCursorToLeft(toRemove: number): void;
+  protected removeFromCursorToLeft(toRemove: number): void {
+    let __toRemove =
+      toRemove >= this.driverBufferCursor ? this.driverBufferCursor : toRemove;
+
+    if (__toRemove === 0) return;
+
+    if ((this.termios.lFlag & termios.ECHO) !== 0) {
+      // CSI Ps D  Cursor Backward Ps Times (default = 1) (CUB)
+      // CSI Ps P  Delete Ps Character(s) (default = 1) (DCH)
+      this.printTerminal(`\x1b[${__toRemove}D\x1b[${__toRemove}P`);
+    }
+    this.driverBuffer =
+      this.driverBuffer.slice(0, this.driverBufferCursor - __toRemove) +
+      this.driverBuffer.slice(this.driverBufferCursor);
+    this.driverBufferCursor -= __toRemove;
+  }
+
+  // called after a program changes `termios`
+  public termiosChanged(): void {}
+
+  public sessionEnded(_processManager: ProcessManager): void {}
 
   public abstract getScreenSize(): Winsize;
 
@@ -615,8 +665,11 @@ export abstract class AbstractTermiosTerminal implements Terminal {
           break;
         }
         default: {
-          this.pushDriverInputBuffer(data[0]);
-          break;
+          // Keep both parts of a surrogate pair together
+          const char = String.fromCodePoint(data.codePointAt(0));
+          this.pushDriverInputBuffer(char);
+          data = data.slice(char.length);
+          continue;
         }
       }
 

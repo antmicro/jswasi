@@ -55,6 +55,7 @@ import {
 } from "./types.js";
 import ProcessManager, { DEFAULT_WORK_DIR, DescriptorEntry, FdTable } from "./process-manager.js";
 import { EventSource } from "./devices.js";
+import { TerminalDescriptor } from "./filesystem/virtual-filesystem/terminals/terminal-descriptor.js";
 import { basename, msToNs, realpath, nsToTimerDelay, remainingTime } from "./utils.js";
 import { FsaFilesystem } from "./filesystem/fsa-filesystem/fsa-filesystem.js";
 
@@ -382,7 +383,13 @@ async function handleSyscall(
         if (ignoredSignals !== undefined && child !== undefined)
           child.ignoredSignals = ignoredSignals;
         if (background && child !== undefined) {
-          if (session) processManager.createSession(child.id);
+          if (session) {
+            processManager.createSession(child.id);
+            // Opening a terminal makes it the terminal of the session
+            const stdin = fds.getDesc(0);
+            if (stdin instanceof TerminalDescriptor)
+              processManager.setControllingTerminal(child.id, stdin.terminal, true);
+          }
           else if (pgid !== undefined)
             processManager.setProcessGroup(processId, child.id, pgid);
           const terminal = processManager.getTerminal(child.tty);

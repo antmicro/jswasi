@@ -190,7 +190,7 @@ const STOP_BY_DEFAULT =
   (1 << constants.WASI_SIGTTIN) |
   (1 << constants.WASI_SIGTTOU);
 
-type TTY = { maj: number; min: number } | null;
+export type TTY = { maj: number; min: number } | null;
 
 // Final state of a child process
 export type ExitedChild = {
@@ -708,6 +708,34 @@ export default class ProcessManager {
 
     process.pgid = pid;
     process.sid = pid;
+    process.tty = null;
+    return constants.WASI_ESUCCESS;
+  }
+
+  // Only a session leader without a terminal can get one. The leader can be a
+  // program that replaced the process that called setsid(), see `execChild`.
+  setControllingTerminal(
+    pid: number,
+    terminal: Terminal,
+    keepForeground: boolean = false
+  ): number {
+    const process = this.processInfos[this.processInfos[pid].tgid];
+    const current = this.getTerminal(process.tty);
+    if (current === terminal) return constants.WASI_ESUCCESS;
+    if (this.visibleProcess(process).id !== process.sid || current !== undefined)
+      return constants.WASI_EPERM;
+
+    for (const other of Object.values(this.processInfos))
+      if (other.sid === process.sid) other.tty = terminal.tty;
+    if (!keepForeground)
+      terminal.foregroundGroup = { pgid: process.pgid, owner: process.id };
+    return constants.WASI_ESUCCESS;
+  }
+
+  dropControllingTerminal(pid: number, terminal: Terminal): number {
+    const process = this.processInfos[this.processInfos[pid].tgid];
+    if (this.getTerminal(process.tty) !== terminal) return constants.WASI_ENOTTY;
+    process.tty = null;
     return constants.WASI_ESUCCESS;
   }
 
@@ -1155,12 +1183,10 @@ export default class ProcessManager {
       terminal !== undefined &&
       this.isInSubtree(terminal.foregroundPid, id)
     )
-      terminal.foregroundPid = process.parentId;
-
-    // The process that chose the foreground group is gone, go back to tracking
-    // the foreground process
-    if (terminal?.foregroundGroup?.owner === id)
-      terminal.foregroundGroup = null;
+      terminal.foregroundPid =
+        this.getTerminal(this.processInfos[process.parentId].tty) === terminal
+          ? process.parentId
+          : null;
 
     clearTimeout(process.timer?.timeout);
     process.worker.terminate();
@@ -1170,6 +1196,13 @@ export default class ProcessManager {
     // remove process from process array, this has to be done before terminating
     // the children so that they don't try to give the control back to it
     delete this.processInfos[id];
+
+    if (process.sid === id) terminal?.sessionEnded(this);
+
+    // The process that chose the foreground group is gone, go back to tracking
+    // the foreground process
+    if (terminal?.foregroundGroup?.owner === id)
+      terminal.foregroundGroup = null;
 
     // Background children outlive their parent, init takes them over. Threads
     // and foreground children don't: the parent waits for the latter in the

@@ -1,12 +1,13 @@
 // @ts-ignore
 import * as vfs from "../../../third_party/vfs.js";
 // import * as termios from "./termios.js";
+import { major } from "../devices/driver-manager.js";
 import {
   TerminalDriver,
   AbstractTermiosTerminal,
   Winsize,
-  ioctlRequests,
 } from "./terminal.js";
+import { TerminalDescriptor } from "./terminal-descriptor.js";
 import * as termios from "./termios.js";
 import {
   DEFAULT_ENV,
@@ -15,10 +16,8 @@ import {
   FdTable,
 } from "../../../process-manager.js";
 import { Fdflags, Rights, Descriptor } from "../../filesystem.js";
-import { UserData, EventType, PollEvent } from "../../../types.js";
 import * as constants from "../../../constants.js";
 import { initFilesystem } from "../../top-level-fs.js";
-import { AbstractVirtualDeviceDescriptor } from "../devices/abstract-device-descriptor.js";
 import ProcessManager from "../../../process-manager.js";
 
 const DEFAULT_HTERM_TERMIOS: termios.Termios = {
@@ -53,51 +52,9 @@ class Hterm extends AbstractTermiosTerminal {
     this.terminal.io.print(data);
   }
 
-  protected override moveCursorRight(shift: number): void {
-    let __shift =
-      shift >= this.driverBuffer.length - this.driverBufferCursor
-        ? this.driverBuffer.length - this.driverBufferCursor
-        : shift;
-
-    if (__shift === 0) return;
-
-    if ((this.termios.lFlag & termios.ECHO) !== 0) {
-      // CSI Ps C  Cursor Forward Ps Times (default = 1) (CUF)
-      this.terminal.io.print(`\x1b[${__shift}C`);
-    }
-    this.driverBufferCursor += __shift;
+  override termiosChanged(): void {
+    this.terminal.setInsertMode((this.termios.lFlag & termios.ICANON) !== 0);
   }
-
-  protected override moveCursorLeft(shift: number): void {
-    let __shift =
-      shift >= this.driverBufferCursor ? this.driverBufferCursor : shift;
-
-    if (__shift === 0) return;
-
-    if ((this.termios.lFlag & termios.ECHO) !== 0) {
-      // CSI Ps D  Cursor Backward Ps Times (default = 1) (CUB)
-      this.terminal.io.print(`\x1b[${__shift}D`);
-    }
-    this.driverBufferCursor -= __shift;
-  }
-
-  protected override removeFromCursorToLeft(toRemove: number): void {
-    let __toRemove =
-      toRemove >= this.driverBufferCursor ? this.driverBufferCursor : toRemove;
-
-    if (__toRemove === 0) return;
-
-    if ((this.termios.lFlag & termios.ECHO) !== 0) {
-      this.terminal.cursorLeft(__toRemove);
-      // CSI Ps P  Delete Ps Character(s) (default = 1) (DCH)
-      this.terminal.io.print(`\x1b[${__toRemove}P`);
-    }
-    this.driverBuffer =
-      this.driverBuffer.slice(0, this.driverBufferCursor - __toRemove) +
-      this.driverBuffer.slice(this.driverBufferCursor);
-    this.driverBufferCursor -= __toRemove;
-  }
-
 
   public getScreenSize(): Winsize {
     let scrollPort = this.terminal.scrollPort_.getScreenSize();
@@ -252,6 +209,7 @@ export class HtermDeviceDriver implements TerminalDriver {
     }
 
     const __term = this.__initTerminal(__args.terminal);
+    __term.tty = { maj: major.MAJ_HTERM, min: __ttyMin };
     this.terminals[__ttyMin] = __term;
     this.__initFsaDropImport(
       __ttyMin,
@@ -318,20 +276,16 @@ export class HtermDeviceDriver implements TerminalDriver {
   }
 }
 
-class VirtualHtermDescriptor extends AbstractVirtualDeviceDescriptor {
+class VirtualHtermDescriptor extends TerminalDescriptor {
   constructor(
     fs_flags: Fdflags,
     fs_rights_base: Rights,
     fs_rights_inheriting: Rights,
     ino: vfs.CharacterDev,
     private hterm: Hterm,
-    private processManager: ProcessManager
+    processManager: ProcessManager
   ) {
-    super(fs_flags, fs_rights_base, fs_rights_inheriting, ino);
-  }
-
-  isatty(): boolean {
-    return true;
+    super(fs_flags, fs_rights_base, fs_rights_inheriting, ino, hterm, processManager);
   }
 
   override async write(
@@ -345,192 +299,5 @@ class VirtualHtermDescriptor extends AbstractVirtualDeviceDescriptor {
       window.buffer += data;
     }
     return { err: constants.WASI_ESUCCESS, written: BigInt(buffer.byteLength) };
-  }
-
-  override async read(
-    len: number,
-    workerId: number
-  ): Promise<{ err: number; buffer: ArrayBuffer }> {
-    if (this.processManager.stopBackgroundReader(workerId, this.hterm))
-      return { err: constants.WASI_EINTR, buffer: new ArrayBuffer(0) };
-
-    if (this.hterm.dataForUser() > 0) {
-      return {
-        err: constants.WASI_ESUCCESS,
-        buffer: this.hterm.readToUser(len),
-      };
-    } else if (this.fdstat.fs_flags & constants.WASI_FDFLAG_NONBLOCK) {
-      return {
-        err: constants.WASI_EAGAIN,
-        buffer: new ArrayBuffer(0),
-      };
-    } else {
-      // Return custom promise which is resolved in onTerminalInput hterm callback
-      return new Promise<{ err: number; buffer: ArrayBuffer }>((resolve) => {
-        this.hterm.bufRequestQueue.push({
-          len,
-          pid: workerId,
-          resolve,
-        });
-      });
-    }
-  }
-
-  override interrupt(workerId: number): void {
-    this.hterm.interruptReads(workerId);
-  }
-
-  override async ioctl(
-    request: number,
-    buf: Uint8Array,
-    workerId?: number
-  ): Promise<number> {
-    let err = constants.WASI_ENOBUFS;
-
-    switch (request) {
-      case ioctlRequests.TCGETS: {
-        if (buf.byteLength < termios.TERMIOS_SIZE) break;
-
-        const view = new DataView(buf.buffer, buf.byteOffset, termios.TERMIOS_SIZE);
-
-        view.setUint32(termios.C_IFLAG_OFFSET, this.hterm.termios.iFlag, true);
-        view.setUint32(termios.C_OFLAG_OFFSET, this.hterm.termios.oFlag, true);
-        view.setUint32(termios.C_CFLAG_OFFSET, this.hterm.termios.cFlag, true);
-        view.setUint32(termios.C_LFLAG_OFFSET, this.hterm.termios.lFlag, true);
-        view.setUint8(termios.C_LINE_OFFSET, 0);
-        for (let i = 0; i < termios.NCCS; i++) {
-          view.setUint8(termios.C_CC_OFFSET + i, this.hterm.termios.cc[i]);
-        }
-        view.setUint32(termios.ISPEED_OFFSET, termios.B38400, true);
-        view.setUint32(termios.OSPEED_OFFSET, termios.B38400, true);
-
-        err = constants.WASI_ESUCCESS;
-        break;
-      }
-      case ioctlRequests.TCSETS:
-      case ioctlRequests.TCSETSW:
-      case ioctlRequests.TCSETSF: {
-        if (buf.byteLength < termios.TERMIOS_SIZE) break;
-
-        const view = new DataView(buf.buffer, buf.byteOffset, termios.TERMIOS_SIZE);
-
-        this.hterm.termios.iFlag = view.getUint32(termios.C_IFLAG_OFFSET, true);
-        this.hterm.termios.oFlag = view.getUint32(termios.C_OFLAG_OFFSET, true);
-        this.hterm.termios.cFlag = view.getUint32(termios.C_CFLAG_OFFSET, true);
-        this.hterm.termios.lFlag = view.getUint32(termios.C_LFLAG_OFFSET, true);
-        for (let i = 0; i < termios.NCCS; i++) {
-          this.hterm.termios.cc[i] = view.getUint8(termios.C_CC_OFFSET + i);
-        }
-
-        // TODO: flush pending input for TCSETSF
-
-        this.hterm.terminal.setInsertMode(
-          (this.hterm.termios.lFlag & termios.ICANON) !== 0
-        );
-
-        err = constants.WASI_ESUCCESS;
-        break;
-      }
-      case ioctlRequests.TIOCGPGRP: {
-        if (buf.byteLength < 4) break;
-
-        const pgid =
-          this.hterm.foregroundGroup?.pgid ??
-          this.processManager.processInfos[this.hterm.foregroundPid]?.pgid;
-        if (pgid === undefined) {
-          err = constants.WASI_ENOTTY;
-          break;
-        }
-
-        new DataView(buf.buffer, buf.byteOffset, 4).setInt32(0, pgid, true);
-
-        err = constants.WASI_ESUCCESS;
-        break;
-      }
-      case ioctlRequests.TIOCSPGRP: {
-        if (buf.byteLength < 4) break;
-
-        if (workerId === undefined) {
-          err = constants.WASI_EINVAL;
-          break;
-        }
-
-        const pgid = new DataView(buf.buffer, buf.byteOffset, 4).getInt32(0, true);
-        this.hterm.foregroundGroup = { pgid, owner: workerId };
-
-        err = constants.WASI_ESUCCESS;
-        break;
-      }
-      case ioctlRequests.TIOCGWINSZ: {
-        if (buf.byteLength < 8) break;
-
-        const winsize = await this.hterm.getScreenSize();
-        const __buf = new Uint16Array(buf.buffer, buf.byteOffset);
-
-        __buf[0] = winsize.cellsHeight;
-        __buf[1] = winsize.cellsWidth;
-        __buf[2] = winsize.pxWidth;
-        __buf[3] = winsize.pxHeight;
-
-        err = constants.WASI_ESUCCESS;
-        break;
-      }
-      default: {
-        if (
-          (ioctlRequests.TCGETS <= request && request <= ioctlRequests.FIOQSIZE) ||
-          (ioctlRequests.TIOCGPTN <= request && request <= ioctlRequests.TIOCGEXCL) ||
-          (ioctlRequests.FIOSETOWN <= request && request <= ioctlRequests.SIOCGSTAMPNS)
-        ) {
-          err = constants.WASI_ENOTSUP;
-        } else {
-          err = constants.WASI_EINVAL;
-        }
-        break;
-      }
-    }
-    return err;
-  }
-
-  override addPollSub(
-    userdata: UserData,
-    eventType: EventType,
-    workerId: number
-  ): Promise<PollEvent> {
-    switch (eventType) {
-      case constants.WASI_EVENTTYPE_FD_WRITE: {
-        return Promise.resolve({
-          userdata,
-          error: constants.WASI_ESUCCESS,
-          eventType,
-          nbytes: 0n,
-        });
-      }
-      case constants.WASI_EVENTTYPE_FD_READ: {
-        if (this.hterm.dataForUser() === 0) {
-          return new Promise((resolve: (event: PollEvent) => void) => {
-            this.hterm.subs.push({
-              pid: workerId,
-              userdata,
-              tag: eventType,
-              resolve,
-            });
-          });
-        }
-        return Promise.resolve({
-          userdata,
-          error: constants.WASI_ESUCCESS,
-          eventType,
-          nbytes: BigInt(this.hterm.dataForUser()),
-        });
-      }
-      default: {
-        return Promise.resolve({
-          userdata,
-          error: constants.WASI_EINVAL,
-          eventType,
-          nbytes: 0n,
-        });
-      }
-    }
   }
 }

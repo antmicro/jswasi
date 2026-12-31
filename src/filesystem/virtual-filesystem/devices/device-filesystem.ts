@@ -20,6 +20,7 @@ import {
 } from "../../filesystem.js";
 import { FifoDescriptor } from "./fifo.js";
 import { DriverManager, major } from "./driver-manager.js";
+import { PTMX_MINOR } from "../terminals/pty.js";
 
 type DeviceFilesystemOpts = {
   driverManager: DriverManager;
@@ -74,7 +75,7 @@ export class DeviceFilesystem extends VirtualFilesystem {
         gid: 0,
         parent: navigated.dir._dir["."],
       });
-      navigated.dir.addEntry(path, index);
+      navigated.dir.addEntry(navigated.name, index);
     } else {
       const [_, index] = this.virtualFs._iNodeMgr.createINode(vfs.CharacterDev, {
         mode: vfs.DEFAULT_FILE_PERM,
@@ -83,7 +84,7 @@ export class DeviceFilesystem extends VirtualFilesystem {
         rdev: dev,
         parent: navigated.dir._dir["."],
       });
-      navigated.dir.addEntry(path, index);
+      navigated.dir.addEntry(navigated.name, index);
     }
 
     return constants.WASI_ESUCCESS;
@@ -204,6 +205,8 @@ export async function createDeviceFilesystem(
     vfs.mkDev(major.MAJ_MEMORY, memMinor.DEV_URANDOM),
   );
   await devfs.mknodat(undefined, "tty", vfs.mkDev(major.MAJ_TTY, 0));
+  await devfs.mknodat(undefined, "ptmx", vfs.mkDev(major.MAJ_PTY, PTMX_MINOR));
+  await devfs.mkdirat(undefined, "pts");
   await devfs.mknodat(undefined, "ttyH0", vfs.mkDev(major.MAJ_HTERM, 0));
   await devfs.mknodat(undefined, "ttyH1", vfs.mkDev(major.MAJ_HTERM, 1));
   await devfs.mknodat(
