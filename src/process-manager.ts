@@ -168,6 +168,17 @@ export class FdTable {
   }
 }
 
+// Signals that do nothing by default. The last three should stop the process,
+// but it is not supported.
+const IGNORED_BY_DEFAULT =
+  (1 << constants.WASI_SIGCHLD) |
+  (1 << constants.WASI_SIGCONT) |
+  (1 << constants.WASI_SIGURG) |
+  (1 << constants.WASI_SIGWINCH) |
+  (1 << constants.WASI_SIGTSTP) |
+  (1 << constants.WASI_SIGTTIN) |
+  (1 << constants.WASI_SIGTTOU);
+
 type TTY = { maj: number; min: number } | null;
 
 // Final state of a child process
@@ -193,6 +204,18 @@ export class ProcessInfo {
   public isOrphan = false;
   // Process group, inherited from the parent
   public pgid: number;
+  // Masks of signals, bit n stands for signal n. The process itself has to run
+  // the handlers of caught signals, so they are only collected here.
+  public caughtSignals = 0;
+  public ignoredSignals = 0;
+  // Memory shared with the worker, it can check it without a syscall
+  public readonly signalState = new Int32Array(
+    new SharedArrayBuffer(4 * constants.SIGNAL_STATE_SIZE)
+  );
+  // Foreground child that replaced the process, see `exec` in the spawn syscall
+  public execChild: number | null = null;
+  // Stops the syscall that the process is waiting for
+  public interrupt: (() => void) | null = null;
   public terminationNotifier: EventSource | null = null;
   public timestamp: number;
   children: number[];
@@ -221,6 +244,14 @@ export class ProcessInfo {
     this.timestamp = new Date().getTime();
     this.children = [];
     this.pgid = id;
+  }
+
+  get pendingSignals(): number {
+    return Atomics.load(this.signalState, constants.SIGNAL_STATE_PENDING);
+  }
+
+  set pendingSignals(mask: number) {
+    Atomics.store(this.signalState, constants.SIGNAL_STATE_PENDING, mask);
   }
 }
 
@@ -299,8 +330,11 @@ export default class ProcessManager {
       tty,
       isForeground,
     );
-    if (parentId !== null)
-      this.processInfos[id].pgid = this.processInfos[parentId].pgid;
+    if (parentId !== null) {
+      const parent = this.processInfos[parentId];
+      this.processInfos[id].pgid = parent.pgid;
+      this.processInfos[id].ignoredSignals = parent.ignoredSignals;
+    }
 
     worker.onmessage = (event) => this.syscallCallback(event, this);
 
@@ -455,6 +489,7 @@ export default class ProcessManager {
         args,
         env,
         this.moduleMemoryInfos[command],
+        this.processInfos[id].signalState,
       ]);
     }
 
@@ -544,6 +579,91 @@ export default class ProcessManager {
 
     process.pgid = pgid === 0 ? id : pgid;
     return constants.WASI_ESUCCESS;
+  }
+
+  // Send a signal to a process, returns an error code
+  sendSignal(pid: number, signal: number): number {
+    const process = this.processInfos[pid];
+
+    if (process === undefined) return constants.WASI_ESRCH;
+    if (signal < 0 || signal > constants.WASI_SIGNAL_MAX)
+      return constants.WASI_EINVAL;
+    if (signal === 0) return constants.WASI_ESUCCESS;
+    if (process.execChild !== null)
+      return this.sendSignal(process.execChild, signal);
+
+    const bit = 1 << signal;
+
+    if (signal !== constants.WASI_SIGKILL) {
+      // Processes can not be stopped
+      if (signal === constants.WASI_SIGSTOP) return constants.WASI_ENOTSUP;
+
+      if ((process.ignoredSignals & bit) !== 0) return constants.WASI_ESUCCESS;
+
+      if ((process.caughtSignals & bit) !== 0) {
+        process.pendingSignals |= bit;
+        process.interrupt?.();
+        return constants.WASI_ESUCCESS;
+      }
+
+      if (
+        signal === constants.WASI_SIGINT &&
+        process.terminationNotifier !== null
+      ) {
+        this.publishEvent(constants.WASI_EXT_EVENT_SIGINT, pid);
+        return constants.WASI_ESUCCESS;
+      }
+
+      // Like in Linux, init gets only signals that it has a handler for
+      if ((IGNORED_BY_DEFAULT & bit) !== 0 || pid === 0)
+        return constants.WASI_ESUCCESS;
+    }
+
+    // When a command terminates on a fatal signal whose number is N, Bash uses
+    // the value 128+N as the exit status.
+    this.terminateProcess(pid, 128 + signal, signal);
+    return constants.WASI_ESUCCESS;
+  }
+
+  // Wait for a blocking operation that a signal can interrupt. `interrupt`
+  // should make it return as soon as possible.
+  async interruptible<T>(
+    pid: number,
+    operation: () => Promise<T>,
+    interrupt: () => void
+  ): Promise<T> {
+    const process = this.processInfos[pid];
+    const promise = operation();
+    process.interrupt = interrupt;
+    try {
+      return await promise;
+    } finally {
+      process.interrupt = null;
+    }
+  }
+
+  // Return pending signals and forget them. If there are none and `wait` is
+  // set, wait for any.
+  async takeSignals(pid: number, wait: boolean): Promise<number> {
+    const process = this.processInfos[pid];
+
+    if (process.pendingSignals === 0 && wait)
+      await new Promise<void>((resolve) => {
+        process.interrupt = resolve;
+      });
+
+    process.interrupt = null;
+    const pending = process.pendingSignals;
+    process.pendingSignals = 0;
+    return pending;
+  }
+
+  // Stop all waits for children of the process
+  interruptWaits(parentId: number) {
+    const parent = this.processInfos[parentId];
+    const waiters = parent.childWaiters;
+    parent.childWaiters = [];
+    waiters.forEach(({ resolve }) => resolve({ err: constants.WASI_EINTR }));
   }
 
   // Wait for a background child of `parentId` to terminate and forget it.
@@ -661,6 +781,9 @@ export default class ProcessManager {
           signal,
         });
 
+      if (process.id === process.tgid && !process.isOrphan)
+        this.sendSignal(parent.id, constants.WASI_SIGCHLD);
+
     }
 
     const terminal = this.getTerminal(process.tty);
@@ -712,6 +835,15 @@ export default class ProcessManager {
       }
     });
 
+    const parent = this.processInfos[process.parentId];
+    if (parent?.execChild === id) {
+      // The parent does not exist from the point of view of other processes, it
+      // terminates in the same way as the program that replaced it
+      parent.execChild = null;
+      this.terminateProcess(parent.id, exitNo, signal);
+      return;
+    }
+
     // notify parent that they can resume operation
     if (id !== 0 && process.parentLock != null) {
       Atomics.store(process.parentLock, 0, exitNo);
@@ -726,7 +858,26 @@ export default class ProcessManager {
 
   publishEvent(events: EventType, pid: number) {
     // The process might have been terminated together with its parent
-    if (this.processInfos[pid] === undefined) return;
+    const process = this.processInfos[pid];
+    if (process === undefined) return;
+
+    // The program that replaced this one decides what to do
+    if (process.execChild !== null) {
+      this.publishEvent(events, process.execChild);
+      return;
+    }
+
+    // Processes that handle signals get them instead of the events
+    const handled = process.caughtSignals | process.ignoredSignals;
+    if (
+      (events & constants.WASI_EXT_EVENT_SIGINT) !== 0 &&
+      (handled & (1 << constants.WASI_SIGINT)) !== 0
+    ) {
+      this.sendSignal(pid, constants.WASI_SIGINT);
+      events &= ~constants.WASI_EXT_EVENT_SIGINT;
+    }
+    if ((events & constants.WASI_EXT_EVENT_WINCH) !== 0)
+      this.sendSignal(pid, constants.WASI_SIGWINCH);
 
     // If sigint is published and target process doesn't override SIGINT, terminate process
     if (

@@ -84,6 +84,10 @@ export type SpawnArgs = {
   redirects: Redirect[];
   // Name of the program from its path is used by default
   argv0?: string;
+  // Mask of ignored signals, inherited from the parent by default
+  ignoredSignals?: number;
+  // The program replaces its parent, like after exec() in POSIX
+  exec?: boolean;
 };
 
 export type ChdirArgs = { dir: string; sharedBuffer: SharedArrayBuffer };
@@ -211,6 +215,18 @@ export type FilestatSetSizeArgs = {
   sharedBuffer: SharedArrayBuffer;
   fd: number;
   size: bigint;
+};
+
+export type SignalActionsArgs = {
+  sharedBuffer: SharedArrayBuffer;
+  // Bit n of a mask stands for signal n
+  caught?: number;
+  ignored?: number;
+};
+
+export type TakeSignalsArgs = {
+  sharedBuffer: SharedArrayBuffer;
+  wait: boolean;
 };
 
 export type SetpgidArgs = {

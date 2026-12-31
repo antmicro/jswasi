@@ -173,7 +173,10 @@ export interface Descriptor {
    * err - error code
    * written - number of succesfully written bytes
    */
-  write(buffer: ArrayBuffer): Promise<{ err: number; written: bigint }>;
+  write(
+    buffer: ArrayBuffer,
+    workerId?: number
+  ): Promise<{ err: number; written: bigint }>;
 
   /*
    * Writes data to the underlying file at a given position, ignoring the file cursor
@@ -247,6 +250,11 @@ export interface Descriptor {
    *
    * @returns status code
    */
+  /**
+   * Stops blocking operations of a process, they should return EINTR
+   */
+  interrupt(workerId: number): void;
+
   ioctl(request: number, buf?: Uint8Array, workerId?: number): Promise<number>;
 
   /*
@@ -328,6 +336,8 @@ export abstract class AbstractDescriptor implements Descriptor {
 
   duplicateFd() {}
 
+  interrupt(_workerId: number): void {}
+
   abstract getFilestat(): Promise<{ err: number; filestat: Filestat }>;
   abstract setFilestatTimes(atim: Timestamp, mtim: Timestamp): Promise<number>;
   abstract close(): Promise<number>;
@@ -342,7 +352,8 @@ export abstract class AbstractDescriptor implements Descriptor {
   ): Promise<{ err: number; buffer: ArrayBuffer }>;
   abstract arrayBuffer(): Promise<{ err: number; buffer: ArrayBuffer }>;
   abstract write(
-    buffer: ArrayBuffer
+    buffer: ArrayBuffer,
+    workerId?: number
   ): Promise<{ err: number; written: bigint }>;
   abstract pwrite(
     buffer: ArrayBuffer,

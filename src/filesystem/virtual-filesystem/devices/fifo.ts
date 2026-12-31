@@ -64,8 +64,18 @@ export class FifoDescriptor
     return false;
   }
 
-  override async read(len: number): Promise<{ err: number; buffer: ArrayBuffer }> {
-    let buf = await this.ino.read(len);
+  override interrupt(workerId: number): void {
+    this.ino.interrupt(workerId);
+  }
+
+  override async read(
+    len: number,
+    workerId?: number
+  ): Promise<{ err: number; buffer: ArrayBuffer }> {
+    let buf = await this.ino.read(len, workerId);
+
+    if (buf === null)
+      return { err: constants.WASI_EINTR, buffer: new ArrayBuffer(0) };
 
     return {
       err: constants.WASI_ESUCCESS,
@@ -73,7 +83,10 @@ export class FifoDescriptor
     };
   }
 
-  override async write(buffer: ArrayBuffer): Promise<{ err: number; written: bigint }> {
+  override async write(
+    buffer: ArrayBuffer,
+    workerId?: number
+  ): Promise<{ err: number; written: bigint }> {
     if (
       (this.fdstat.fs_flags & constants.WASI_FDFLAG_NONBLOCK) !== 0 &&
       this.ino.reader !== fifoPeerState.CLOSED &&
@@ -81,8 +94,9 @@ export class FifoDescriptor
     )
       return { err: constants.WASI_EAGAIN, written: 0n };
 
-    if (!(await this.ino.write(buffer)))
-      return { err: constants.WASI_EPIPE, written: 0n };
+    const result = await this.ino.write(buffer, workerId);
+    if (result === null) return { err: constants.WASI_EINTR, written: 0n };
+    if (!result) return { err: constants.WASI_EPIPE, written: 0n };
 
     return {
       err: constants.WASI_ESUCCESS,

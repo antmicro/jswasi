@@ -2672,7 +2672,7 @@ class Fifo extends INode {
 
   // Returns false if all readers of a pipe have already closed it. If there is
   // not enough space in a pipe, returns a promise that waits for it.
-  write(buf) {
+  write(buf, pid) {
     if (buf.byteLength === 0) return true;
 
     if (this.isPipe()) {
@@ -2680,7 +2680,7 @@ class Fifo extends INode {
 
       if (this.writeQueue.length !== 0 || !this.hasSpace(buf.byteLength))
         return new Promise(resolve => {
-          this.writeQueue.push({ buf, resolve });
+          this.writeQueue.push({ buf, pid, resolve });
         });
     }
 
@@ -2702,7 +2702,19 @@ class Fifo extends INode {
       this.notify(this.messages[0].byteLength - this.currentOffset);
   }
 
-  read(bytes) {
+  // Cancel reads and writes that a process waits for, they resolve with null
+  interrupt(pid) {
+    const cancel = queue => {
+      const interrupted = queue.filter(request => request.pid === pid);
+      interrupted.forEach(request => request.resolve(null));
+      return queue.filter(request => request.pid !== pid);
+    };
+    this.readQueue = cancel(this.readQueue);
+    this.writeQueue = cancel(this.writeQueue);
+    this.admitWrites();
+  }
+
+  read(bytes, pid) {
     if (bytes === 0) return new ArrayBuffer(0);
 
     const buf = this.messages[0];
@@ -2712,7 +2724,7 @@ class Fifo extends INode {
         return new ArrayBuffer(0);
 
       return new Promise(resolve => {
-        this.readQueue.push({ bytes, resolve });
+        this.readQueue.push({ bytes, pid, resolve });
       });
     }
 

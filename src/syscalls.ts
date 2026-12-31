@@ -31,6 +31,8 @@ import {
   CleanInodesArgs,
   KillArgs,
   WaitpidArgs,
+  SignalActionsArgs,
+  TakeSignalsArgs,
   FilestatSetSizeArgs,
   SetpgidArgs,
   GetpgidArgs,
@@ -59,6 +61,9 @@ declare global {
   }
 }
 
+// Only processes that catch signals can get EINTR from them
+const INTERRUPTIBLE_SYSCALLS = ["fd_read", "fd_write", "poll_oneoff", "waitpid"];
+
 export default async function syscallCallback(
   event: MessageEvent,
   processManager: ProcessManager
@@ -66,6 +71,18 @@ export default async function syscallCallback(
   const [processId, action, data] = event.data;
   const fullCommand = processManager.processInfos[processId].cmd;
   const processName = fullCommand.substr(fullCommand.lastIndexOf("/") + 1);
+
+  // Let the process handle its signals before it blocks
+  if (
+    INTERRUPTIBLE_SYSCALLS.includes(action) &&
+    processManager.processInfos[processId].pendingSignals !== 0
+  ) {
+    const lck = new Int32Array(data.sharedBuffer, 0, 1);
+    Atomics.store(lck, 0, constants.WASI_EINTR);
+    Atomics.notify(lck, 0);
+    return;
+  }
+
   switch (action) {
     case "console": {
       console.log(
@@ -171,7 +188,7 @@ export default async function syscallCallback(
       break;
     }
     case "spawn": {
-      const { path, args, env, sharedBuffer, background, redirects, argv0 } =
+      const { path, args, env, sharedBuffer, background, redirects, argv0, ignoredSignals, exec } =
         data as SpawnArgs;
       const parentLck = new Int32Array(sharedBuffer, 0, 1);
       const childPID = new Int32Array(sharedBuffer, 4, 1);
@@ -320,7 +337,7 @@ export default async function syscallCallback(
       Atomics.store(childPID, 0, processManager.nextProcessId);
 
       try {
-        const id = await processManager.spawnProcess(
+        const spawned = processManager.spawnProcess(
           processId,
           background ? null : parentLck,
           path,
@@ -330,6 +347,13 @@ export default async function syscallCallback(
           background,
           processManager.processInfos[processId].cwd,
         );
+        // The process is already registered, but it is not running yet
+        const child = processManager.processInfos[childPID[0]];
+        if (ignoredSignals !== undefined && child !== undefined)
+          child.ignoredSignals = ignoredSignals;
+        if (exec && !background && child !== undefined)
+          processManager.processInfos[processId].execChild = child.id;
+        const id = await spawned;
         if (env["DEBUG"] === "1") {
           const newProcessName = path.split("/").slice(-1)[0];
           console.log(
@@ -513,10 +537,15 @@ export default async function syscallCallback(
           const writeBuffer = new Uint8Array(size);
           writeBuffer.set(new Uint8Array(sharedBuffer, 8, size));
 
+          const desc = fds.getDesc(fd);
           const __res =
             offset === undefined
-              ? await fds.getDesc(fd).write(writeBuffer.buffer)
-              : await fds.getDesc(fd).pwrite(writeBuffer.buffer, offset);
+              ? await processManager.interruptible(
+                  processId,
+                  () => desc.write(writeBuffer.buffer, processId),
+                  () => desc.interrupt(processId)
+                )
+              : await desc.pwrite(writeBuffer.buffer, offset);
           err = __res.err;
           written[0] = Number(__res.written);
         }
@@ -556,7 +585,12 @@ export default async function syscallCallback(
           if (offset !== undefined) {
             res = await fds.getDesc(fd).pread(len, offset);
           } else {
-            res = await fds.getDesc(fd).read(len, processId);
+            const desc = fds.getDesc(fd);
+            res = await processManager.interruptible(
+              processId,
+              () => desc.read(len, processId),
+              () => desc.interrupt(processId)
+            );
           }
           err = res.err;
           readBuf.set(new Uint8Array(res.buffer));
@@ -1031,7 +1065,11 @@ export default async function syscallCallback(
       const { fds } = processManager.processInfos[processId];
 
       let __events: PollEvent[] = [];
-      await Promise.any(
+      let interrupt: () => void;
+      const interrupted = new Promise<void>((resolve) => {
+        interrupt = resolve;
+      });
+      const waitForEvents = () => Promise.any([interrupted, ...
         subs.map((sub) => {
           let __subPromise;
           switch (sub.eventType) {
@@ -1087,6 +1125,11 @@ export default async function syscallCallback(
           }
           return __subPromise.then((event: PollEvent) => __events.push(event));
         })
+      ]);
+      await processManager.interruptible(
+        processId,
+        waitForEvents as () => Promise<unknown>,
+        interrupt
       );
 
       const eventBufView = new DataView(eventBuf, 0);
@@ -1109,7 +1152,11 @@ export default async function syscallCallback(
       });
 
       Atomics.store(lock, 1, nOccured);
-      Atomics.store(lock, 0, constants.WASI_ESUCCESS);
+      Atomics.store(
+        lock,
+        0,
+        nOccured > 0 ? constants.WASI_ESUCCESS : constants.WASI_EINTR
+      );
       Atomics.notify(lock, 0);
 
       break;
@@ -1174,29 +1221,11 @@ export default async function syscallCallback(
           ? processManager.processesInGroup(-processId)
           : [processId].filter((id) => processManager.processInfos[id]);
 
-      let exitStatus = constants.WASI_ESUCCESS;
-      if (signalNumber !== constants.WASI_SIGKILL) {
-        // For now, we support SigKill only
-        console.log(
-          `Process=${processId} send usupported singnal: ${signalNumber}!`
-        );
-        exitStatus = constants.WASI_EINVAL;
-      } else if (targets.length === 0) {
-        console.log(
-          `Process=${processId} send singnal to process ${processId} that does not exist!`
-        );
-        exitStatus = constants.WASI_ESRCH;
-      } else {
-        // In bash:
-        // When a command terminates on a fatal signal whose number is N,
-        // Bash uses the value 128+N as the exit status.
-        for (const target of targets) {
-          await processManager.terminateProcess(
-            target,
-            128 + signalNumber,
-            signalNumber
-          );
-        }
+      let exitStatus = constants.WASI_ESRCH;
+      for (const target of targets) {
+        // Terminating one process of a group may terminate others as well
+        const err = processManager.sendSignal(target, signalNumber);
+        if (err !== constants.WASI_ESRCH) exitStatus = err;
       }
 
       Atomics.store(lck, 0, exitStatus);
@@ -1251,16 +1280,44 @@ export default async function syscallCallback(
       Atomics.notify(lck, 0);
       break;
     }
+    case "signal_actions": {
+      const { sharedBuffer, caught, ignored } = data as SignalActionsArgs;
+      const lck = new Int32Array(sharedBuffer, 0, 1);
+      const previous = new Uint32Array(sharedBuffer, 4, 2);
+
+      const process = processManager.processInfos[processId];
+      previous[0] = process.caughtSignals;
+      previous[1] = process.ignoredSignals;
+      if (caught !== undefined) process.caughtSignals = caught;
+      if (ignored !== undefined) process.ignoredSignals = ignored;
+
+      Atomics.store(lck, 0, constants.WASI_ESUCCESS);
+      Atomics.notify(lck, 0);
+      break;
+    }
+    case "take_signals": {
+      const { sharedBuffer, wait } = data as TakeSignalsArgs;
+      const lck = new Int32Array(sharedBuffer, 0, 1);
+
+      new Uint32Array(sharedBuffer, 4, 1)[0] = await processManager.takeSignals(
+        processId,
+        wait
+      );
+
+      Atomics.store(lck, 0, constants.WASI_ESUCCESS);
+      Atomics.notify(lck, 0);
+      break;
+    }
     case "waitpid": {
       const { sharedBuffer, pid, options } = data as WaitpidArgs;
 
       const lck = new Int32Array(sharedBuffer, 0, 1);
       const result = new Int32Array(sharedBuffer, 4, 3);
 
-      const { err, child } = await processManager.waitForChild(
+      const { err, child } = await processManager.interruptible(
         processId,
-        pid,
-        options
+        () => processManager.waitForChild(processId, pid, options),
+        () => processManager.interruptWaits(processId)
       );
 
       result[0] = child?.pid ?? 0;

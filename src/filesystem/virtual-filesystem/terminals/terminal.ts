@@ -639,6 +639,15 @@ export abstract class AbstractTermiosTerminal implements Terminal {
     }
   }
 
+  // Remove read requests of a process that got a signal
+  public interruptReads(pid: number): void {
+    const interrupted = this.bufRequestQueue.filter((req) => req.pid === pid);
+    this.bufRequestQueue = this.bufRequestQueue.filter((req) => req.pid !== pid);
+    interrupted.forEach((req) =>
+      req.resolve({ err: constants.WASI_EINTR, buffer: new ArrayBuffer(0) })
+    );
+  }
+
   public dataForUser(): number {
     return this.userBuffer.length();
   }

@@ -39,6 +39,8 @@ import {
   MountArgs,
   KillArgs,
   WaitpidArgs,
+  SignalActionsArgs,
+  TakeSignalsArgs,
   FilestatSetSizeArgs,
   SetpgidArgs,
   GetpgidArgs,
@@ -214,12 +216,13 @@ let env: Record<string, string>;
 let memory: WebAssembly.Memory;
 let memoryInfo: ModuleMemoryInfo | null;
 let threadStartArgs: ptr | undefined = undefined;
+let signalState: Int32Array | undefined = undefined;
 
 onmessage = async (e) => {
   if (!started) {
     if (e.data[0] === "start") {
       started = true;
-      [, mod, myself, programArgs, env, memoryInfo] = e.data;
+      [, mod, myself, programArgs, env, memoryInfo, signalState] = e.data;
 
       try {
         await start_wasm();
@@ -866,6 +869,8 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           background,
           argv0,
           clear_env,
+          ignored_signals,
+          exec,
         }: {
           path: string;
           args: string[];
@@ -877,6 +882,10 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           argv0?: string;
           // Optional, do not inherit the environment, use only extended_env
           clear_env?: boolean;
+          // Optional, inherited by default
+          ignored_signals?: number;
+          // Optional, replace the calling process, it can't be set with background
+          exec?: boolean;
         } = JSON.parse(json);
         workerConsoleLog(
           `${path} ${args} ${extended_env} ${background} ${redirects_ptr}, ${n_redirects}`,
@@ -951,6 +960,8 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
             background,
             redirects: redirects,
             argv0,
+            ignoredSignals: ignored_signals,
+            exec,
           } as SpawnArgs,
         ]);
 
@@ -1248,6 +1259,67 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         return {
           exitStatus: Atomics.load(lck, 0),
           outputSize: 0,
+        };
+      }
+      case "signal_actions": {
+        // Sets masks of caught and ignored signals if they are present and
+        // returns the previous ones: uint32 caught, uint32 ignored
+        const outputSize = 8;
+        if (outputBuffer.byteLength < outputSize) {
+          return {
+            exitStatus: constants.WASI_ENOBUFS,
+            outputSize: 0,
+          };
+        }
+
+        const { caught, ignored }: { caught?: number; ignored?: number } =
+          JSON.parse(json);
+
+        const sharedBuffer = new SharedArrayBuffer(4 + outputSize);
+        const lck = new Int32Array(sharedBuffer, 0, 1);
+        lck[0] = -1;
+
+        workerConsoleLog(`signal_actions(${caught}, ${ignored})`);
+
+        sendToKernel([
+          "signal_actions",
+          { sharedBuffer, caught, ignored } as SignalActionsArgs,
+        ]);
+        Atomics.wait(lck, 0, -1);
+
+        outputBuffer.set(new Uint8Array(sharedBuffer, 4, outputSize), 0);
+
+        return {
+          exitStatus: Atomics.load(lck, 0),
+          outputSize,
+        };
+      }
+      case "take_signals": {
+        // Returns the mask of pending signals and clears it: uint32 pending
+        const outputSize = 4;
+        if (outputBuffer.byteLength < outputSize) {
+          return {
+            exitStatus: constants.WASI_ENOBUFS,
+            outputSize: 0,
+          };
+        }
+
+        const { wait }: { wait: boolean } = JSON.parse(json);
+
+        const sharedBuffer = new SharedArrayBuffer(4 + outputSize);
+        const lck = new Int32Array(sharedBuffer, 0, 1);
+        lck[0] = -1;
+
+        workerConsoleLog(`take_signals(${wait})`);
+
+        sendToKernel(["take_signals", { sharedBuffer, wait } as TakeSignalsArgs]);
+        Atomics.wait(lck, 0, -1);
+
+        outputBuffer.set(new Uint8Array(sharedBuffer, 4, outputSize), 0);
+
+        return {
+          exitStatus: Atomics.load(lck, 0),
+          outputSize,
         };
       }
       case "setpgid": {
@@ -1696,8 +1768,18 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     return Atomics.load(lck, 0);
   }
 
+  // It does not call the kernel, so a program that computes for a long time can
+  // use it to check for signals. EINTR means that the program has to take them,
+  // only a program that has set signal handlers can get it.
   function sched_yield() {
-    return placeholder();
+    if (
+      signalState !== undefined &&
+      Atomics.load(signalState, constants.SIGNAL_STATE_PENDING) !== 0
+    )
+      return constants.WASI_EINTR;
+
+    // It has to be fast, so there is no debug message
+    return constants.WASI_ESUCCESS;
   }
 
   function fd_prestat_get(fd: number, buf: ptr) {
@@ -1985,7 +2067,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     );
 
     view.setInt32(nEvents, nOccured, true);
-    return constants.WASI_ESUCCESS;
+    return lock[0] === -1 ? constants.WASI_ESUCCESS : lock[0];
   }
 
   const placeholder = () => {

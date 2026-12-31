@@ -373,6 +373,10 @@ class VirtualHtermDescriptor extends AbstractVirtualDeviceDescriptor {
     }
   }
 
+  override interrupt(workerId: number): void {
+    this.hterm.interruptReads(workerId);
+  }
+
   override async ioctl(
     request: number,
     buf: Uint8Array,
