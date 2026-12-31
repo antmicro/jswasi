@@ -374,6 +374,8 @@ export class Jswasi {
           break;
         case TAR_FILETYPE.DIRECTORY:
           err = await fs.createDir(entry.name);
+          // For example "./", the root directory
+          if (err === constants.WASI_EEXIST) err = constants.WASI_ESUCCESS;
           break;
         case TAR_FILETYPE.SYMLINK:
           err = await fs.addSymlink(entry.linkname, entry.name);
