@@ -297,21 +297,7 @@ describe("Test proc tree", () => {
     }
   });
 
-  test("Meminfo file should not exist on unsupported browsers", () => {
-    jest
-      .spyOn(processManager, "processInfos", "get")
-      .mockReturnValue(dummyProcessInfos(pid));
-
-    const nodes = topLevelNode.listNodes();
-    expect(nodes.err).toBe(constants.WASI_ESUCCESS);
-    expect(Object.keys(nodes.nodes)).not.toContain("meminfo");
-
-    const meminfoFile = topLevelNode.getNode("meminfo");
-    expect(meminfoFile.err).toBe(constants.WASI_ENOENT);
-    expect(meminfoFile.node).toBe(undefined);
-  });
-
-  test("Meminfo file should work on supported browsers", () => {
+  test("Meminfo file should use the data of the browser if it is available", () => {
     const memoryMock = {
       jsHeapSizeLimit: 4096,
       usedJSHeapSize: 1024,

@@ -209,6 +209,18 @@ describe("Test format of proc files", () => {
     expect(await read("/proc/filesystems")).toContain("nodev\tvfs\n");
   });
 
+  test("Meminfo should count the memory of processes if the browser does not", async () => {
+    const values = async () => (await read("/proc/meminfo")).match(/\d+/g).map(Number);
+    const total = 4 * 1024 * 1024;
+    manager.processInfos[INIT].signalState[constants.PROCESS_STATE_MEMORY] = 2;
+    manager.processInfos[pid].signalState[constants.PROCESS_STATE_MEMORY] = 5;
+    expect(await values()).toEqual([total, total - 7 * 64, total - 7 * 64]);
+
+    // The program was replaced by exec
+    manager.processInfos[pid].execChild = 9;
+    expect(await values()).toEqual([total, total - 2 * 64, total - 2 * 64]);
+  });
+
   test("Size of a filesystem should be available", async () => {
     const statfs = async (path: string) => {
       const sharedBuffer = new SharedArrayBuffer(24);
