@@ -110,6 +110,16 @@ export class FifoDescriptor
   }
 
   override async ioctl(request: number, buf?: Uint8Array): Promise<number> {
+    // The major number of the request is not known here. Requests of other
+    // devices, for instance terminals, have different numbers or bigger arguments.
+    if (
+      request > fifoMode.PIPE ||
+      buf === undefined ||
+      buf.byteLength === 0 ||
+      buf.byteLength > 4
+    )
+      return constants.WASI_ENOTTY;
+
     this.ino.setMode(request, buf[0] !== 0);
     return Promise.resolve(constants.WASI_ESUCCESS);
   }

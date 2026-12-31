@@ -8,7 +8,7 @@ import { VirtualFilesystem } from "../../src/filesystem/virtual-filesystem/virtu
 import * as constants from "../../src/constants";
 
 const EMPTY_MODULE = Uint8Array.of(0, 0x61, 0x73, 0x6d, 1, 0, 0, 0);
-const { WASI_ESUCCESS, WASI_EBADF, WASI_EINVAL, WASI_ESPIPE } = constants;
+const { WASI_ESUCCESS, WASI_EBADF, WASI_EINVAL, WASI_ENOTTY, WASI_ESPIPE } = constants;
 const globals = globalThis as any;
 
 class DummyWorker {
@@ -141,5 +141,32 @@ describe("Test fd_filestat_set_size", () => {
     expect(await setSize(await open("/program"), -1n)).toBe(WASI_EINVAL);
     const readonly = await open("/program", 0, constants.WASI_EXT_RIGHTS_STDIN);
     expect(await setSize(readonly, 0n)).toBe(WASI_EINVAL);
+  });
+});
+
+describe("Test ioctl", () => {
+  const ioctl = async (fd: number, command: number, size: number) =>
+    (await syscall("ioctl", { fd, command }, size)).err;
+
+  test("ioctl on a closed descriptor should return EBADF", async () => {
+    expect(await ioctl(1234, 1, 4)).toBe(WASI_EBADF);
+  });
+
+  test("ioctl on a file should return ENOTTY", async () => {
+    expect(await ioctl(await open("/program"), 1, 60)).toBe(WASI_ENOTTY);
+  });
+
+  test("Terminal requests should not change the mode of a fifo", async () => {
+    await tfs.mknodat(undefined, "/dev/fifo", -1, -1);
+    const fd = await open("/dev/fifo", 0, constants.WASI_EXT_RIGHTS_STDIN);
+    const { desc } = manager.processInfos[0].fds.getFdEntry(fd);
+    const setMode = jest.spyOn((desc as any).ino, "setMode");
+
+    expect(await ioctl(fd, 1, 60)).toBe(WASI_ENOTTY); // TCGETS
+    expect(await ioctl(fd, 3, 60)).toBe(WASI_ENOTTY); // TCSETSW
+    expect(await ioctl(fd, 0x0f, 4)).toBe(WASI_ENOTTY); // TIOCGPGRP
+    expect(setMode).not.toHaveBeenCalled();
+    expect(await ioctl(fd, 3, 4)).toBe(WASI_ESUCCESS); // FIFOSPIPE
+    expect(setMode).toHaveBeenCalledTimes(1);
   });
 });

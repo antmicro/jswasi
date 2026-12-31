@@ -1280,7 +1280,7 @@ export default async function syscallCallback(
       const { fds } = processManager.processInfos[processId];
       let desc = fds.getDesc(fd);
 
-      if (fd === undefined) {
+      if (desc === undefined) {
         Atomics.store(lck, 0, constants.WASI_EBADF);
         Atomics.notify(lck, 0);
         break;
