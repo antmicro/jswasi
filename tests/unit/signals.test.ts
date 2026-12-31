@@ -496,6 +496,73 @@ describe("Test stopped processes", () => {
   });
 });
 
+describe("Test fork", () => {
+  let messages: any[][];
+  const fork = async (id: number, arg = 0) => {
+    const { err, out } = await syscall(id, "fork", { memory: new ArrayBuffer(8), arg });
+    expect(err).toBe(WASI_ESUCCESS);
+    return out[0];
+  };
+
+  beforeEach(() => {
+    messages = [];
+    globals.Worker = class {
+      postMessage(message: any[]) {
+        messages.push(message);
+      }
+      terminate() {}
+    };
+  });
+
+  test("Child should inherit the state of its parent", async () => {
+    const parent = manager.processInfos[pid];
+    manager.setProcessGroup(INIT, pid, 0);
+    await setActions(pid, bit(WASI_SIGUSR1), bit(WASI_SIGINT));
+    parent.pendingSignals = bit(WASI_SIGUSR1);
+    parent.cwd = "/dev";
+    parent.env = { A: "1" };
+
+    const id = await fork(pid, 123);
+    const child = manager.processInfos[id];
+    expect(child).toMatchObject({
+      parentId: pid, tgid: id, pgid: pid, sid: parent.sid, cmd: "/program", cwd: "/dev", args: ["program"],
+      caughtSignals: parent.caughtSignals, ignoredSignals: parent.ignoredSignals, pendingSignals: 0,
+    });
+    expect(messages).toHaveLength(1);
+    expect(messages[0][0]).toBe("start_fork");
+    expect(messages[0][1]).toBeInstanceOf(WebAssembly.Module);
+    expect(messages[0][messages[0].length - 1]).toBe(123);
+
+    child.cwd = "/";
+    child.env["A"] = "2";
+    expect(parent).toMatchObject({ cwd: "/dev", env: { A: "1" } });
+  });
+
+  test("Child should have a copy of the descriptor table", async () => {
+    const { fd, desc } = await openFifo(pid, "/dev/fifo", constants.WASI_EXT_RIGHTS_STDOUT);
+    const { fds } = manager.processInfos[pid];
+    fds.duplicateFd(fd, 10);
+    fds.getFdEntry(fd).fdFlags |= constants.WASI_EXT_FDFLAG_CLOEXEC;
+
+    const child = manager.processInfos[await fork(pid)].fds;
+    expect(child.getDesc(10)).toBe(desc);
+    expect(child.getDesc(fd)).toBe(desc);
+    expect(child.getFdEntry(fd).fdFlags).toBe(fds.getFdEntry(fd).fdFlags);
+
+    child.freeFd(fd);
+    expect(fds.getDesc(fd)).toBe(desc);
+    expect(child.addFile(desc)).toBe(fd);
+    expect(fds.addFile(desc)).toBe(fd + 1);
+  });
+
+  test("Parent should be able to wait for the child", async () => {
+    const id = await fork(pid);
+    const wait = manager.waitForChild(pid, id, 0);
+    await syscallCallback({ data: [id, "proc_exit", 3] } as MessageEvent, manager);
+    expect(await wait).toMatchObject({ err: WASI_ESUCCESS, child: { pid: id, exitCode: 3, signal: 0 } });
+  });
+});
+
 describe("Test sessions", () => {
   test("Session should be inherited and a new one should have a new group", async () => {
     expect((await syscall(pid, "setsid")).err).toBe(WASI_ESUCCESS);

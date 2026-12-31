@@ -243,6 +243,14 @@ export type SetTimerArgs = {
   interval?: number;
 };
 
+export type ForkArgs = {
+  sharedBuffer: SharedArrayBuffer;
+  // Copy of the memory of the process
+  memory: ArrayBuffer;
+  // Passed to wasi_fork_start in the child
+  arg: number;
+};
+
 export type SetsidArgs = {
   sharedBuffer: SharedArrayBuffer;
 };

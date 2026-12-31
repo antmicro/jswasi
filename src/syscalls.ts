@@ -37,6 +37,7 @@ import {
   FilestatSetSizeArgs,
   SetpgidArgs,
   SetsidArgs,
+  ForkArgs,
   GetpgidArgs,
   IoctlArgs,
   ClockSub,
@@ -1313,6 +1314,16 @@ async function handleSyscall(
       const lck = new Int32Array(sharedBuffer, 0, 1);
 
       Atomics.store(lck, 0, processManager.setProcessGroup(processId, pid, pgid));
+      Atomics.notify(lck, 0);
+      break;
+    }
+    case "fork": {
+      const { sharedBuffer, memory, arg } = data as ForkArgs;
+      const lck = new Int32Array(sharedBuffer, 0, 1);
+      const pid = new Int32Array(sharedBuffer, 4, 1);
+
+      pid[0] = processManager.forkProcess(processId, memory, arg);
+      Atomics.store(lck, 0, constants.WASI_ESUCCESS);
       Atomics.notify(lck, 0);
       break;
     }

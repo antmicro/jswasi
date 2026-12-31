@@ -59,13 +59,18 @@ export class FdTable {
     this.topFd = Object.keys(fds).length - 1;
   }
 
-  public clone(): FdTable {
+  // Descriptors for a new program or, with `isFork`, an exact copy of the table
+  public clone(isFork: boolean = false): FdTable {
     var fdTable = new FdTable([]);
     fdTable.freeFds = this.freeFds.slice(0);
 
     for (let key in this.fdt) {
-      if ((this.fdt[key].fdFlags & constants.WASI_EXT_FDFLAG_CLOEXEC) === 0) {
+      if (
+        isFork ||
+        (this.fdt[key].fdFlags & constants.WASI_EXT_FDFLAG_CLOEXEC) === 0
+      ) {
         fdTable.fdt[key] = new DescriptorEntry(this.fdt[key].desc);
+        if (isFork) fdTable.fdt[key].fdFlags = this.fdt[key].fdFlags;
         fdTable.fdt[key].desc.duplicateFd();
       } else {
         fdTable.freeFds.push(Number(key));
@@ -229,6 +234,8 @@ export class ProcessInfo {
   // Called when the process is continued, null if it is not stopped
   public continueWaiters: (() => void)[] | null = null;
   public args: string[] = [];
+  // Code of the program, it may be an interpreter of `cmd`
+  public module: WebAssembly.Module | null = null;
   // Time that the process spent outside of syscalls, in milliseconds
   public cpuTime = 0;
   // Beginning of the time that is not in cpuTime yet, null in a syscall
@@ -532,6 +539,7 @@ export default class ProcessManager {
       this.terminateProcess(id, constants.EXIT_INTERRUPTED);
     } else {
       this.processInfos[id].args = args;
+      this.processInfos[id].module = this.compiledModules[command];
       this.processInfos[id].leaveSyscall();
       // TODO: pass module through SharedArrayBuffer to save on copying time (it seems to be a big bottleneck)
       this.processInfos[id].worker.postMessage([
@@ -544,6 +552,47 @@ export default class ProcessManager {
         this.processInfos[id].signalState,
       ]);
     }
+
+    return id;
+  }
+
+  // Start a background copy of the process. `memory` is a copy of its memory,
+  // and `arg` is passed to the function that the child starts in.
+  forkProcess(parentId: number, memory: ArrayBuffer, arg: number): number {
+    const id = this.nextProcessId++;
+    const parent = this.processInfos[parentId];
+    const worker = new Worker(this.scriptName, { type: "module" });
+    const child = new ProcessInfo(
+      id,
+      id,
+      parent.cmd,
+      worker,
+      parent.fds.clone(true),
+      parentId,
+      null,
+      this.syscallCallback,
+      { ...parent.env },
+      parent.cwd,
+      parent.isJob,
+      parent.tty,
+      false,
+    );
+
+    child.pgid = parent.pgid;
+    child.sid = parent.sid;
+    child.caughtSignals = parent.caughtSignals;
+    child.ignoredSignals = parent.ignoredSignals;
+    child.args = parent.args;
+    child.module = parent.module;
+    this.processInfos[id] = child;
+    parent.children.push(id);
+
+    worker.onmessage = (event) => this.syscallCallback(event, this);
+    child.leaveSyscall();
+    worker.postMessage(
+      ["start_fork", child.module, id, child.args, child.env, child.signalState, memory, arg],
+      [memory]
+    );
 
     return id;
   }
@@ -584,9 +633,10 @@ export default class ProcessManager {
     process["children"].push(id);
 
     worker.onmessage = (event) => this.syscallCallback(event, this);
-    const module = this.compiledModules[process.cmd];
+    const module = process.module;
 
     this.processInfos[id].args = process.args;
+    this.processInfos[id].module = module;
     this.processInfos[id].leaveSyscall();
     this.processInfos[id].worker.postMessage([
       "start_thread",

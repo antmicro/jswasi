@@ -45,6 +45,7 @@ import {
   FilestatSetSizeArgs,
   SetpgidArgs,
   SetsidArgs,
+  ForkArgs,
   GetpgidArgs,
   IoctlArgs,
   FdRenumberArgs,
@@ -220,6 +221,10 @@ let memory: WebAssembly.Memory;
 let memoryInfo: ModuleMemoryInfo | null;
 let threadStartArgs: ptr | undefined = undefined;
 let signalState: Int32Array | undefined = undefined;
+let instance: WebAssembly.Instance | undefined = undefined;
+// Set in a child created by fork: a copy of the memory of the parent and the
+// argument of wasi_fork_start
+let forkState: { memory: ArrayBuffer; arg: number } | undefined = undefined;
 
 onmessage = async (e) => {
   if (!started) {
@@ -236,12 +241,18 @@ onmessage = async (e) => {
       started = true;
       [, mod, myself, memory, threadStartArgs, env] = e.data;
       await start_wasm();
+    } else if (e.data[0] === "start_fork") {
+      started = true;
+      let parentMemory, arg;
+      [, mod, myself, programArgs, env, signalState, parentMemory, arg] = e.data;
+      forkState = { memory: parentMemory, arg };
+      await start_wasm();
     }
   }
 };
 
 // TODO: add class for msg sent to kernel
-function sendToKernel(msg: any) {
+function sendToKernel(msg: any, transfer: Transferable[] = []) {
   if (signalState !== undefined && memory !== undefined)
     Atomics.store(
       signalState,
@@ -249,7 +260,7 @@ function sendToKernel(msg: any) {
       memory.buffer.byteLength / constants.WASM_PAGE_SIZE,
     );
   // @ts-ignore
-  postMessage([myself, ...msg]);
+  postMessage([myself, ...msg], transfer);
 }
 
 function workerConsoleLog(msg: any) {
@@ -1393,6 +1404,45 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           outputSize: 0,
         };
       }
+      case "fork": {
+        // `fork` needs: int pid
+        if (outputBuffer.byteLength < 4) {
+          return {
+            exitStatus: constants.WASI_ENOBUFS,
+            outputSize: 0,
+          };
+        }
+        // The child can not return from this function, because its stack is
+        // empty. It starts in an exported function instead.
+        if (memoryInfo?.isShared || !instance?.exports["wasi_fork_start"]) {
+          return {
+            exitStatus: constants.WASI_ENOTSUP,
+            outputSize: 0,
+          };
+        }
+
+        const { arg }: { arg: number } = JSON.parse(json);
+
+        const sharedBuffer = new SharedArrayBuffer(4 + 4);
+        const lck = new Int32Array(sharedBuffer, 0, 1);
+        lck[0] = -1;
+
+        workerConsoleLog(`fork(${arg})`);
+
+        const copy = memory.buffer.slice(0);
+        sendToKernel(
+          ["fork", { sharedBuffer, memory: copy, arg } as ForkArgs],
+          [copy]
+        );
+        Atomics.wait(lck, 0, -1);
+
+        outputBuffer.set(new Uint8Array(sharedBuffer, 4, 4), 0);
+
+        return {
+          exitStatus: Atomics.load(lck, 0),
+          outputSize: 4,
+        };
+      }
       case "setsid": {
         const sharedBuffer = new SharedArrayBuffer(4);
         const lck = new Int32Array(sharedBuffer, 0, 1);
@@ -2474,11 +2524,24 @@ async function importWasmModule(
 
   workerConsoleLog("WebAssembly.instantiate");
 
-  const instance = await WebAssembly.instantiate(module, moduleImports);
+  instance = await WebAssembly.instantiate(module, moduleImports);
   if (!memoryInfo?.isShared)
     memory = instance.exports["memory"] as WebAssembly.Memory;
 
   try {
+    if (forkState) {
+      const { memory: parentMemory, arg } = forkState;
+      forkState = undefined;
+      const missing = parentMemory.byteLength - memory.buffer.byteLength;
+      if (missing > 0) memory.grow(missing / constants.WASM_PAGE_SIZE);
+      new Uint8Array(memory.buffer).set(new Uint8Array(parentMemory));
+
+      // @ts-ignore
+      instance.exports["wasi_fork_start"](myself, arg);
+      doExit(0);
+      return;
+    }
+
     // @ts-ignore
     // eslint-disable-next-line no-underscore-dangle
     instance.exports._start();
