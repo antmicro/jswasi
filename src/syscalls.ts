@@ -431,9 +431,14 @@ async function handleSyscall(
 
       let err;
       const { fds } = processManager.processInfos[processId];
-      if (fd > 2 && fd < 4) {
+      const desc = fds.getDesc(fd);
+      if (
+        fd > 2 &&
+        fd < 4 &&
+        desc?.getFdstat().fs_filetype === constants.WASI_FILETYPE_DIRECTORY
+      ) {
         preopenType[0] = constants.WASI_PREOPENTYPE_DIR;
-        nameLen[0] = basename(fds.getDesc(fd).getPath()).length;
+        nameLen[0] = basename(desc.getPath()).length;
         err = constants.WASI_ESUCCESS;
       } else {
         err = constants.WASI_EBADF;

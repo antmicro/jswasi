@@ -190,3 +190,21 @@ describe("Test spawn", () => {
     expect(await spawn({ argv0: "" })).toEqual(["", "a", "b"]);
   });
 });
+
+describe("Test fd_prestat_get", () => {
+  const prestat = async (fd: number) => (await syscall("fd_prestat_get", { fd })).err;
+
+  test("Only an open directory should be reported", async () => {
+    const { fds } = manager.processInfos[0];
+    if (fds.getDesc(3) !== undefined) fds.freeFd(3);
+    expect(await prestat(3)).toBe(WASI_EBADF);
+
+    fds.setFd(3, fds.getFdEntry(await open("/program")));
+    expect(await prestat(3)).toBe(WASI_EBADF);
+
+    fds.freeFd(3);
+    fds.setFd(3, fds.getFdEntry(await open("/")));
+    expect(await prestat(3)).toBe(WASI_ESUCCESS);
+    expect(await prestat(4)).toBe(WASI_EBADF);
+  });
+});
