@@ -526,4 +526,14 @@ describe("Test VirtualFilesystem Extended unlinkat and renameat", () => {
     const newStat = await fs.getFilestat("dir2/moved.txt");
     expect(newStat.err).toBe(constants.WASI_ESUCCESS);
   });
+
+  test("times of files are in nanoseconds", async () => {
+    const start = BigInt(Date.now()) * 1000000n;
+    const { desc } = await fs.open("time", 0, constants.WASI_O_CREAT, 0n, 0n, 0, 0);
+    expect((await desc.getFilestat()).filestat.mtim).toBeGreaterThanOrEqual(start);
+    await desc.setFilestatTimes(1n, 2n);
+    expect((await desc.getFilestat()).filestat).toMatchObject({ atim: 1n, mtim: 2n });
+    await desc.write(new ArrayBuffer(1));
+    expect((await desc.getFilestat()).filestat.mtim).toBeGreaterThanOrEqual(start);
+  });
 });

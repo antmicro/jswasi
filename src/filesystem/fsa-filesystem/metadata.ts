@@ -6,11 +6,11 @@ export async function delStoredData(path: string) {
   del(path);
 }
 
-export async function getStoredData(path: string): Promise<Filestat> {
+export async function getStoredData<T = Filestat>(path: string): Promise<T> {
   return get(path);
 }
 
-export async function setStoredData(path: string, storedData: Filestat) {
+export async function setStoredData<T = Filestat>(path: string, storedData: T) {
   set(path, storedData);
 }
 

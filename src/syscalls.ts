@@ -1009,7 +1009,17 @@ async function handleSyscall(
       const { fds } = processManager.processInfos[processId];
       let desc = fds.getDesc(fd);
       if (desc && path !== undefined) {
-        const res = await processManager.filesystem.openat(desc, path, flags);
+        const res = await processManager.filesystem.openat(
+          desc,
+          path,
+          flags,
+          0,
+          0,
+          // It is not going to be read or written
+          constants.WASI_RIGHT_FD_FILESTAT_SET_TIMES,
+          0n,
+          processId
+        );
         desc = res.desc;
         err = res.err;
       }
@@ -1033,12 +1043,12 @@ async function handleSyscall(
             if ((fst_flags & constants.WASI_FSTFLAGS_ATIM) !== 0) {
               __atim = st_atim;
             } else if ((fst_flags & constants.WASI_FSTFLAGS_ATIM_NOW) !== 0) {
-              __atim = msToNs(performance.now());
+              __atim = msToNs(Date.now());
             }
             if ((fst_flags & constants.WASI_FSTFLAGS_MTIM) !== 0) {
               __mtim = st_mtim;
             } else if ((fst_flags & constants.WASI_FSTFLAGS_MTIM_NOW) !== 0) {
-              __mtim = msToNs(performance.now());
+              __mtim = msToNs(Date.now());
             }
             err = await desc.setFilestatTimes(__atim, __mtim);
           } else {

@@ -1,4 +1,5 @@
 import * as constants from "../../constants.js";
+import { msToNs } from "../../utils.js";
 import {
   Fdflags,
   Rights,
@@ -21,6 +22,10 @@ interface FsaDescriptor extends AbstractDescriptor {
   metadataPath: string;
   keepMetadata: boolean;
 }
+
+// `mtim` is used only if it was set for this version of the file. The browser
+// keeps the time of the last change, `modified` is a copy of it.
+type StoredFilestat = Filestat & { modified?: number };
 
 function initFsaDesc(
   desc: FsaDescriptor,
@@ -54,13 +59,17 @@ export async function initializeFsaDesc(desc: FsaDescriptor): Promise<void> {
 async function setFilestatTimesFsaDesc(
   desc: FsaDescriptor,
   atim: Timestamp,
-  mtim: Timestamp
+  mtim: Timestamp,
+  modified?: number
 ): Promise<number> {
   if (desc.keepMetadata) {
-    let filestat = await getStoredData(desc.metadataPath);
+    let filestat = await getStoredData<StoredFilestat>(desc.metadataPath);
 
     if (atim !== undefined) filestat.atim = atim;
-    if (mtim !== undefined) filestat.mtim = mtim;
+    if (mtim !== undefined) {
+      filestat.mtim = mtim;
+      filestat.modified = modified;
+    }
 
     if (atim !== undefined || mtim !== undefined) {
       await setStoredData(desc.metadataPath, filestat);
@@ -238,7 +247,11 @@ export class FsaFileDescriptor
   }
 
   async setFilestatTimes(atim: Timestamp, mtim: Timestamp): Promise<number> {
-    return setFilestatTimesFsaDesc(this, atim, mtim);
+    // The time is valid until the next change of the contents
+    await this.flush();
+    this.file = undefined;
+    const modified = (await this.__getFile()).file?.lastModified;
+    return setFilestatTimesFsaDesc(this, atim, mtim, modified);
   }
 
   async write(buffer: ArrayBuffer): Promise<{ err: number; written: bigint }> {
@@ -313,16 +326,23 @@ export class FsaFileDescriptor
   }
 
   async getFilestat(): Promise<{ err: number; filestat: Filestat }> {
-    let filestat = this.keepMetadata
-      ? await getStoredData(this.metadataPath)
+    let filestat: StoredFilestat | undefined = this.keepMetadata
+      ? await getStoredData<StoredFilestat>(this.metadataPath)
       : FsaFileDescriptor.defaultFilestat;
 
     // TODO: revisit errno choice
     if (filestat === undefined)
       return { err: constants.WASI_ENOTRECOVERABLE, filestat: undefined };
 
-    filestat.size = BigInt((await this.__getFile()).file?.size);
-    return { err: constants.WASI_ESUCCESS, filestat };
+    const { file } = await this.__getFile();
+    const { modified, ...result } = filestat;
+    result.size = BigInt(file?.size);
+    if (file?.lastModified !== undefined) {
+      result.ctim = msToNs(file.lastModified);
+      if (modified !== file.lastModified) result.mtim = result.ctim;
+      if (result.atim === 0n) result.atim = result.mtim;
+    }
+    return { err: constants.WASI_ESUCCESS, filestat: result };
   }
 
   // This function should not be async, in case the local file variable is not

@@ -4,7 +4,7 @@ import {
   Filestat,
   AbstractDeviceDescriptor,
 } from "../../filesystem.js";
-import { wasiFilestat } from "../virtual-filesystem.js";
+import { wasiFilestat } from "../filestat.js";
 
 // @ts-ignore
 import * as vfs from "../../../third_party/vfs.js";

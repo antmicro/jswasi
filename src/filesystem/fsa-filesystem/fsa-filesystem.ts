@@ -9,7 +9,7 @@ import {
   getInodeRandom,
   FilesystemSpace,
 } from "../filesystem.js";
-import { stringToBool, basename, dirname } from "../../utils.js";
+import { stringToBool, basename, dirname, msToNs } from "../../utils.js";
 import * as constants from "../../constants.js";
 import {
   listStoredKeys,
@@ -209,15 +209,16 @@ export class FsaFilesystem implements Filesystem {
       }
     }
     if (this.keepMetadata) {
+      const now = msToNs(Date.now());
       await setStoredData(await initMetadataPath(handle), {
         dev: 1n,
         ino: getInodeRandom(),
         filetype: constants.WASI_FILETYPE_DIRECTORY,
         nlink: 1n,
         size: 4096n,
-        mtim: 0n,
-        atim: 0n,
-        ctim: 0n,
+        mtim: now,
+        atim: now,
+        ctim: now,
       });
     }
     return constants.WASI_ESUCCESS;

@@ -18,41 +18,7 @@ import * as constants from "../../constants.js";
 // @ts-ignore
 import * as vfs from "../../third_party/vfs.js";
 import { UserData, EventType, PollEvent } from "../../types.js";
-
-function wasiFiletype(stat: vfs.Stat): number {
-  switch (stat.mode & vfs.constants.S_IFMT) {
-    case vfs.constants.S_IFREG:
-      return constants.WASI_FILETYPE_REGULAR_FILE;
-    case vfs.constants.S_IFDIR:
-      return constants.WASI_FILETYPE_DIRECTORY;
-    case vfs.constants.S_IFBLK:
-      return constants.WASI_FILETYPE_BLOCK_DEVICE;
-    case vfs.constants.S_IFCHR:
-      return constants.WASI_FILETYPE_CHARACTER_DEVICE;
-    case vfs.constants.S_IFLNK:
-      return constants.WASI_FILETYPE_SYMBOLIC_LINK;
-    case vfs.constants.S_IFIFO:
-      return constants.WASI_FILETYPE_REGULAR_FILE;
-    case vfs.constants.S_IFSOCK:
-      // Posix doesn't include two filetypes for datagram and stream sockets
-      return constants.WASI_FILETYPE_SOCKET_STREAM;
-    default:
-      return constants.WASI_FILETYPE_UNKNOWN;
-  }
-}
-
-export function wasiFilestat(stat: vfs.Stat): Filestat {
-  return {
-    dev: BigInt(stat.dev),
-    ino: BigInt(stat.ino),
-    nlink: BigInt(stat.nlink),
-    filetype: wasiFiletype(stat),
-    size: BigInt(stat.size),
-    atim: BigInt(stat.atime),
-    mtim: BigInt(stat.mtime),
-    ctim: BigInt(stat.ctime),
-  };
-}
+import { wasiFiletype, wasiFilestat } from "./filestat.js";
 
 export class VirtualFilesystem implements Filesystem {
   protected virtualFs: vfs.VirtualFS;
@@ -488,10 +454,17 @@ class VirtualFilesystemFileDescriptor
     };
   }
 
+  private setModified() {
+    const now = new Date();
+    this.desc._iNode._metadata.mtime = now;
+    this.desc._iNode._metadata.ctime = now;
+  }
+
   async write(buffer: ArrayBuffer): Promise<{ err: number; written: bigint }> {
     try {
       const written = await this.desc._iNode.write(buffer, this.cursor);
       this.cursor += written;
+      this.setModified();
       return {
         err: constants.WASI_ESUCCESS,
         written: BigInt(written),
@@ -507,6 +480,7 @@ class VirtualFilesystemFileDescriptor
   ): Promise<{ err: number; written: bigint }> {
     try {
       const written = await this.desc._iNode.write(buffer, Number(offset));
+      this.setModified();
       return {
         err: constants.WASI_ESUCCESS,
         written: BigInt(written),
@@ -553,6 +527,7 @@ class VirtualFilesystemFileDescriptor
 
   async truncate(size: bigint): Promise<number> {
     this.desc._iNode.truncate(Number(size));
+    this.setModified();
     return constants.WASI_ESUCCESS;
   }
 
