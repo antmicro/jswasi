@@ -2625,6 +2625,10 @@ class Fifo extends INode {
     return !this.isPipe() || this.buffered === 0 || this.buffered + size <= PIPE_CAPACITY;
   }
 
+  freeSpace() {
+    return this.isPipe() ? Math.max(0, PIPE_CAPACITY - this.buffered) : Infinity;
+  }
+
   // Resolves when a write would not block
   waitForSpace() {
     if (this.reader === 0 || this.writeQueue.length === 0 && this.hasSpace(1))
@@ -2662,7 +2666,7 @@ class Fifo extends INode {
   }
 
   notify(size) {
-    for (let poll = this.pollQueue.shift(); poll !== undefined; poll = this.pollQueue.shift()) poll(size);
+    for (let poll = this.pollQueue.shift(); poll !== undefined; poll = this.pollQueue.shift()) poll.resolve(size);
   }
 
   sendEof() {
@@ -2774,15 +2778,17 @@ class Fifo extends INode {
     return chunk.buffer;
   }
 
-  addPollSub() {
+  addPollSub(pid) {
     if (this.messages.length !== 0)
       return Promise.resolve(this.messages[0].byteLength - this.currentOffset);
 
     if (this.writer === 0) // report end of file, nothing else is going to happen
       return Promise.resolve(0);
 
+    // A process waits in one poll at a time, forget the previous one
+    this.pollQueue = this.pollQueue.filter(poll => pid === undefined || poll.pid !== pid);
     return new Promise(resolve => {
-      this.pollQueue.push(resolve);
+      this.pollQueue.push({ pid, resolve });
     });
   }
 

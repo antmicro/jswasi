@@ -27,6 +27,10 @@ export const enum fifoPeerState {
   NOT_OPENED = -1,
 };
 
+const PIPE_BUF = 4096;
+// The number of the terminal request, programs also use it for pipes
+export const FIONREAD = 0x1b;
+
 // Open calls on the fifo descriptor are nonblocking, data can be written
 // to a fifo descriptor even if there are no readable descriptors open at
 // the time.
@@ -73,6 +77,13 @@ export class FifoDescriptor
     len: number,
     workerId?: number
   ): Promise<{ err: number; buffer: ArrayBuffer }> {
+    if (
+      (this.fdstat.fs_flags & constants.WASI_FDFLAG_NONBLOCK) !== 0 &&
+      this.ino.messages.length === 0 &&
+      this.ino.writer !== fifoPeerState.CLOSED
+    )
+      return { err: constants.WASI_EAGAIN, buffer: new ArrayBuffer(0) };
+
     let buf = await this.ino.read(len, workerId);
 
     if (buf === null)
@@ -92,8 +103,13 @@ export class FifoDescriptor
       (this.fdstat.fs_flags & constants.WASI_FDFLAG_NONBLOCK) !== 0 &&
       this.ino.reader !== fifoPeerState.CLOSED &&
       !this.ino.hasSpace(buffer.byteLength)
-    )
-      return { err: constants.WASI_EAGAIN, written: 0n };
+    ) {
+      // Small writes are atomic
+      const free = this.ino.freeSpace();
+      if (buffer.byteLength <= PIPE_BUF || free === 0)
+        return { err: constants.WASI_EAGAIN, written: 0n };
+      buffer = buffer.slice(0, free);
+    }
 
     const result = await this.ino.write(buffer, workerId);
     if (result === null) return { err: constants.WASI_EINTR, written: 0n };
@@ -108,13 +124,13 @@ export class FifoDescriptor
   override async addPollSub(
     userdata: UserData,
     eventType: EventType,
-    _workerId: number
+    workerId: number
   ): Promise<PollEvent> {
     let nbytes = 0n;
     if (eventType === constants.WASI_EVENTTYPE_FD_WRITE)
       await this.ino.waitForSpace();
     else
-      nbytes = BigInt(await this.ino.addPollSub());
+      nbytes = BigInt(await this.ino.addPollSub(workerId));
 
     return {
       userdata,
@@ -125,6 +141,10 @@ export class FifoDescriptor
   }
 
   override async ioctl(request: number, buf?: Uint8Array): Promise<number> {
+    if (request === FIONREAD && buf?.byteLength >= 4) {
+      new DataView(buf.buffer, buf.byteOffset, 4).setInt32(0, this.ino.buffered, true);
+      return constants.WASI_ESUCCESS;
+    }
     // The major number of the request is not known here. Requests of other
     // devices, for instance terminals, have different numbers or bigger arguments.
     if (

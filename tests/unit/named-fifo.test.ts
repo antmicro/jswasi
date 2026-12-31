@@ -81,6 +81,20 @@ describe("Test fifos outside of the device filesystem", () => {
     expect(await pending).toBe("def");
   });
 
+  test("Non-blocking descriptors should not wait", async () => {
+    const { WASI_EAGAIN, WASI_FDFLAG_NONBLOCK } = constants;
+    const [reader, writer] = [(await open(READ)).desc, (await open(WRITE)).desc];
+    await reader.setFdstatFlags(WASI_FDFLAG_NONBLOCK);
+    await writer.setFdstatFlags(WASI_FDFLAG_NONBLOCK);
+    expect((await reader.read(1)).err).toBe(WASI_EAGAIN);
+    expect((await writer.write(new ArrayBuffer(60000))).written).toBe(60000n);
+    expect((await writer.write(new ArrayBuffer(10000))).written).toBe(5536n);
+    expect((await writer.write(new ArrayBuffer(1))).err).toBe(WASI_EAGAIN);
+    const size = new Uint8Array(4);
+    expect(await reader.ioctl(0x1b, size)).toBe(WASI_ESUCCESS);
+    expect(new Uint32Array(size.buffer)[0]).toBe(65536);
+  });
+
   test("Moved fifo should have no hidden readers or writers", async () => {
     expect(await tfs.move(undefined, PATH, undefined, "/tmp/moved")).toBe(WASI_ESUCCESS);
     expect(await tfs.move(undefined, "/tmp/moved", undefined, PATH)).toBe(WASI_ESUCCESS);
