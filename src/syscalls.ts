@@ -546,7 +546,7 @@ export default async function syscallCallback(
           err = constants.WASI_EINVAL;
         } else {
           let res;
-          if (offset) {
+          if (offset !== undefined) {
             res = await fds.getDesc(fd).pread(len, offset);
           } else {
             res = await fds.getDesc(fd).read(len, processId);

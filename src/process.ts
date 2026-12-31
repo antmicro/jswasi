@@ -512,43 +512,60 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     return constants.WASI_ESUCCESS;
   }
 
-  function fd_read(fd: number, iovs: ptr, iovsLen: number, nRead: ptr) {
-    workerConsoleLog(`fd_read(${fd}, ${iovs}, ${iovsLen}, ${nRead})`);
-
+  // Read to multiple buffers with a single syscall. A separate syscall for each
+  // buffer is not only slower, it could also block after some data was read.
+  function readToBuffers(
+    syscall: "fd_read" | "fd_pread",
+    fd: number,
+    iovs: ptr,
+    iovsLen: number,
+    offset: bigint | undefined,
+    nRead: ptr,
+  ): number {
     const view = new DataView(memory.buffer);
-    const view8 = new Uint8Array(memory.buffer);
 
-    let read = 0;
-    for (let i = 0; i < iovsLen; i += 1) {
-      const addr = view.getUint32(iovs + 8 * i, true);
-      const len = view.getUint32(iovs + 8 * i + 4, true);
+    let len = 0;
+    for (let i = 0; i < iovsLen; i += 1)
+      len += view.getUint32(iovs + 8 * i + 4, true);
 
-      // TODO: ripe for optimization, addr and len could be put inside a vector and requested all at once
-      const sharedBuffer = new SharedArrayBuffer(4 + 4 + len); // lock, read length, read buffer
-      const lck = new Int32Array(sharedBuffer, 0, 1);
-      lck[0] = -1;
-      const readLen = new Int32Array(sharedBuffer, 4, 1);
-      const readBuf = new Uint8Array(sharedBuffer, 8, len);
+    const sharedBuffer = new SharedArrayBuffer(4 + 4 + len); // lock, read length, read buffer
+    const lck = new Int32Array(sharedBuffer, 0, 1);
+    lck[0] = -1;
+    const readLen = new Int32Array(sharedBuffer, 4, 1);
 
-      sendToKernel([
-        "fd_read",
-        { sharedBuffer, fd, len, offset: undefined } as FdReadArgs,
-      ]);
-      Atomics.wait(lck, 0, -1);
+    sendToKernel([syscall, { sharedBuffer, fd, len, offset } as FdReadArgs]);
+    Atomics.wait(lck, 0, -1);
 
-      const err = Atomics.load(lck, 0);
-      if (err !== constants.WASI_ESUCCESS) {
-        return err;
-      }
-
-      view8.set(readBuf, addr);
-      read += readLen[0];
+    const err = Atomics.load(lck, 0);
+    if (err !== constants.WASI_ESUCCESS) {
+      return err;
     }
-    if (fd > 2) workerConsoleLog(`fd_read read ${read} bytes.`);
+
+    const view8 = new Uint8Array(memory.buffer);
+    const read = readLen[0];
+    let copied = 0;
+    for (let i = 0; i < iovsLen && copied < read; i += 1) {
+      const addr = view.getUint32(iovs + 8 * i, true);
+      const size = Math.min(
+        view.getUint32(iovs + 8 * i + 4, true),
+        read - copied,
+      );
+      view8.set(new Uint8Array(sharedBuffer, 8 + copied, size), addr);
+      copied += size;
+    }
+
+    if (fd > 2) workerConsoleLog(`${syscall} read ${read} bytes.`);
     view.setUint32(nRead, read, true);
 
     return constants.WASI_ESUCCESS;
   }
+
+  function fd_read(fd: number, iovs: ptr, iovsLen: number, nRead: ptr) {
+    workerConsoleLog(`fd_read(${fd}, ${iovs}, ${iovsLen}, ${nRead})`);
+
+    return readToBuffers("fd_read", fd, iovs, iovsLen, undefined, nRead);
+  }
+
   function fd_pread(
     fd: number,
     iovs: ptr,
@@ -559,37 +576,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     if (fd > 2)
       workerConsoleLog(`fd_pread(${fd}, ${iovs}, ${iovsLen}, ${nRead})`);
 
-    const view = new DataView(memory.buffer);
-    const view8 = new Uint8Array(memory.buffer);
-
-    let read = 0;
-    for (let i = 0; i < iovsLen; i += 1) {
-      const addr = view.getUint32(iovs + 8 * i, true);
-      const len = view.getUint32(iovs + 8 * i + 4, true);
-
-      const sharedBuffer = new SharedArrayBuffer(4 + 4 + len); // lock, read length, read buffer
-      const lck = new Int32Array(sharedBuffer, 0, 1);
-      lck[0] = -1;
-      const readLen = new Int32Array(sharedBuffer, 4, 1);
-      const readBuf = new Uint8Array(sharedBuffer, 8, len);
-      sendToKernel([
-        "fd_pread",
-        { sharedBuffer, fd, len, offset } as FdReadArgs,
-      ]);
-      Atomics.wait(lck, 0, -1);
-
-      const err = Atomics.load(lck, 0);
-      if (err !== constants.WASI_ESUCCESS) {
-        return err;
-      }
-
-      view8.set(readBuf, addr);
-      read += readLen[0];
-    }
-    if (fd > 2) workerConsoleLog(`fd_pread read ${read} bytes.`);
-    view.setUint32(nRead, read, true);
-
-    return constants.WASI_ESUCCESS;
+    return readToBuffers("fd_pread", fd, iovs, iovsLen, offset, nRead);
   }
 
   function fd_readdir(
