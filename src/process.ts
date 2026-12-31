@@ -267,7 +267,7 @@ function sendToKernel(msg: any, transfer: Transferable[] = []) {
 }
 
 function workerConsoleLog(msg: any) {
-  if (isDebug()) sendToKernel(["console", msg]);
+  sendToKernel(["console", msg]);
 }
 
 // you can control debug logs dynamically based on DEBUG env variable
@@ -307,7 +307,7 @@ function waitForKernel(lock: Int32Array) {
 
 function doExit(exitCode: number) {
   if (isTerminated) return;
-  workerConsoleLog("calling close()");
+  if (isDebug()) workerConsoleLog("calling close()");
   sendToKernel(["proc_exit", exitCode]);
   // eslint-disable-next-line no-restricted-globals
   self.close();
@@ -321,7 +321,7 @@ const whenceMap: Record<number, number> = {
 
 function WASI(snapshot0: boolean = false): WASICallbacks {
   function environ_sizes_get(environCountPtr: ptr, environSizePtr: ptr) {
-    workerConsoleLog(
+    if (isDebug()) workerConsoleLog(
       `environ_sizes_get(0x${environCountPtr.toString(
         16,
       )}, 0x${environSizePtr.toString(16)})`,
@@ -343,7 +343,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
   }
 
   function environ_get(environ: ptr, environBuf: ptr) {
-    workerConsoleLog(
+    if (isDebug()) workerConsoleLog(
       `environ_get(${environ.toString(16)}, ${environBuf.toString(16)})`,
     );
 
@@ -364,7 +364,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
   }
 
   function args_sizes_get(argc: ptr, argvBufSize: ptr) {
-    workerConsoleLog(
+    if (isDebug()) workerConsoleLog(
       `args_sizes_get(${argc.toString(16)}, ${argvBufSize.toString(16)})`,
     );
 
@@ -384,7 +384,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
   }
 
   function args_get(argv: ptr, argvBuf: ptr) {
-    workerConsoleLog(`args_get(${argv}, 0x${argvBuf.toString(16)})`);
+    if (isDebug()) workerConsoleLog(`args_get(${argv}, 0x${argvBuf.toString(16)})`);
 
     const view = new DataView(memory.buffer);
     const view8 = new Uint8Array(memory.buffer);
@@ -403,7 +403,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
   }
 
   function fd_fdstat_get(fd: number, buf: ptr) {
-    workerConsoleLog(`fd_fdstat_get(${fd}, 0x${buf.toString(16)})`);
+    if (isDebug()) workerConsoleLog(`fd_fdstat_get(${fd}, 0x${buf.toString(16)})`);
 
     const view = new DataView(memory.buffer);
 
@@ -421,7 +421,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
 
     const err = Atomics.load(lck, 0);
     if (err !== constants.WASI_ESUCCESS) {
-      workerConsoleLog(`fd_fdstat_get returned ${err}`);
+      if (isDebug()) workerConsoleLog(`fd_fdstat_get returned ${err}`);
       return err;
     }
 
@@ -430,7 +430,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     view.setBigUint64(buf + 8, rights_base[0], true);
     view.setBigUint64(buf + 16, rights_inheriting[0], true);
 
-    workerConsoleLog(
+    if (isDebug()) workerConsoleLog(
       `fd_fdstat_get returned ${err} {file_type: ${fileType[0]} file_flags: 0 rights_base: ${rights_base[0]} rights_inheriting: ${rights_inheriting}}`,
     );
     return constants.WASI_ESUCCESS;
@@ -483,16 +483,16 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
 
     const err = Atomics.load(lck, 0);
     if (err === 0) {
-      workerConsoleLog(`${syscall} written ${written} bytes.`);
+      if (isDebug()) workerConsoleLog(`${syscall} written ${written} bytes.`);
       view.setUint32(nWritten, written[0], true);
     } else {
-      workerConsoleLog(`${syscall} returned ${err}.`);
+      if (isDebug()) workerConsoleLog(`${syscall} returned ${err}.`);
     }
     return err;
   }
 
   function fd_write(fd: number, iovs: ptr, iovsLen: number, nWritten: ptr) {
-    workerConsoleLog(`fd_write(${fd}, ${iovs}, ${iovsLen}, ${nWritten})`);
+    if (isDebug()) workerConsoleLog(`fd_write(${fd}, ${iovs}, ${iovsLen}, ${nWritten})`);
 
     return writeFromBuffers("fd_write", fd, iovs, iovsLen, undefined, nWritten);
   }
@@ -504,7 +504,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     offset: bigint,
     nWritten: ptr,
   ) {
-    workerConsoleLog(
+    if (isDebug()) workerConsoleLog(
       `fd_pwrite(${fd}, ${iovs}, ${iovsLen}, ${offset}, ${nWritten})`,
     );
 
@@ -512,12 +512,12 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
   }
 
   function proc_exit(exitCode: number) {
-    workerConsoleLog(`proc_exit(${exitCode})`);
+    if (isDebug()) workerConsoleLog(`proc_exit(${exitCode})`);
     doExit(exitCode);
   }
 
   function random_get(bufPtr: ptr, bufLen: number) {
-    workerConsoleLog(`random_get(${bufPtr}, ${bufLen})`);
+    if (isDebug()) workerConsoleLog(`random_get(${bufPtr}, ${bufLen})`);
     const view8 = new Uint8Array(memory.buffer);
     const numbers = new Uint8Array(bufLen);
     crypto.getRandomValues(numbers);
@@ -530,7 +530,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
   }
 
   function clock_time_get(clockId: number, precision: number, time: ptr) {
-    workerConsoleLog(`clock_time_get(${clockId}, ${precision}, ${time})`);
+    if (isDebug()) workerConsoleLog(`clock_time_get(${clockId}, ${precision}, ${time})`);
     const view = new DataView(memory.buffer);
 
     view.setBigUint64(time, utils.now(clockId, CPUTIME_START), true);
@@ -538,7 +538,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
   }
 
   function fd_close(fd: number) {
-    workerConsoleLog(`fd_close(${fd})`);
+    if (isDebug()) workerConsoleLog(`fd_close(${fd})`);
 
     const sharedBuffer = new SharedArrayBuffer(4);
     const lck = new Int32Array(sharedBuffer, 0, 1);
@@ -550,7 +550,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
   }
 
   function fd_filestat_get(fd: number, buf: ptr) {
-    workerConsoleLog(`fd_filestat_get(${fd}, 0x${buf.toString(16)})`);
+    if (isDebug()) workerConsoleLog(`fd_filestat_get(${fd}, 0x${buf.toString(16)})`);
 
     const view = new DataView(memory.buffer);
 
@@ -564,7 +564,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
 
     const err = Atomics.load(lck, 0);
     if (err !== constants.WASI_ESUCCESS) {
-      workerConsoleLog(`fd_filestat_get returned ${err}`);
+      if (isDebug()) workerConsoleLog(`fd_filestat_get returned ${err}`);
       return err;
     }
 
@@ -596,7 +596,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
       view.setBigUint64(buf + 48, mtim, true);
       view.setBigUint64(buf + 56, ctim, true);
     }
-    workerConsoleLog(
+    if (isDebug()) workerConsoleLog(
       `fd_filestat_get returned ${err} {dev: ${dev} ino: ${ino} fileType: ${fileType} nlink: ${nlink} size: ${size} atim: ${atim} mtim: ${mtim} ctim: ${ctim}}`,
     );
 
@@ -645,14 +645,14 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
       copied += size;
     }
 
-    if (fd > 2) workerConsoleLog(`${syscall} read ${read} bytes.`);
+    if (fd > 2) if (isDebug()) workerConsoleLog(`${syscall} read ${read} bytes.`);
     view.setUint32(nRead, read, true);
 
     return constants.WASI_ESUCCESS;
   }
 
   function fd_read(fd: number, iovs: ptr, iovsLen: number, nRead: ptr) {
-    workerConsoleLog(`fd_read(${fd}, ${iovs}, ${iovsLen}, ${nRead})`);
+    if (isDebug()) workerConsoleLog(`fd_read(${fd}, ${iovs}, ${iovsLen}, ${nRead})`);
 
     return readToBuffers("fd_read", fd, iovs, iovsLen, undefined, nRead);
   }
@@ -665,7 +665,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     nRead: ptr,
   ) {
     if (fd > 2)
-      workerConsoleLog(`fd_pread(${fd}, ${iovs}, ${iovsLen}, ${nRead})`);
+      if (isDebug()) workerConsoleLog(`fd_pread(${fd}, ${iovs}, ${iovsLen}, ${nRead})`);
 
     return readToBuffers("fd_pread", fd, iovs, iovsLen, offset, nRead);
   }
@@ -677,7 +677,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     cookie: bigint,
     bufUsedPtr: ptr,
   ) {
-    workerConsoleLog(
+    if (isDebug()) workerConsoleLog(
       `fd_readdir(${fd}, ${buf}, ${bufLen}, ${cookie}, ${bufUsedPtr})`,
     );
 
@@ -708,7 +708,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
   }
 
   function fd_seek(fd: number, offset: BigInt, whence: number, newOffset: ptr) {
-    workerConsoleLog(`fd_seek(${fd}, ${offset}, ${whence}, ${newOffset})`);
+    if (isDebug()) workerConsoleLog(`fd_seek(${fd}, ${offset}, ${whence}, ${newOffset})`);
     const view = new DataView(memory.buffer);
 
     const sharedBuffer = new SharedArrayBuffer(4 + 4 + 8); // lock, _padding, file_pos
@@ -724,7 +724,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     waitForKernel(lck);
 
     const err = Atomics.load(lck, 0);
-    workerConsoleLog(`fd_seek returned ${err}, file_pos = ${file_pos[0]}`);
+    if (isDebug()) workerConsoleLog(`fd_seek returned ${err}, file_pos = ${file_pos[0]}`);
     if (err !== constants.WASI_ESUCCESS) {
       return err;
     }
@@ -740,7 +740,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
       view8.slice(pathPtr, pathPtr + pathLen),
     );
 
-    workerConsoleLog(
+    if (isDebug()) workerConsoleLog(
       `path_create_directory(${fd}, ${path}, ${pathLen}) [path=${path}]`,
     );
 
@@ -771,7 +771,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
       view8.slice(pathPtr, pathPtr + pathLen),
     );
 
-    workerConsoleLog(
+    if (isDebug()) workerConsoleLog(
       `path_filestat_get(${fd}, ${lookupFlags}, ${path}, ${pathLen}, 0x${buf.toString(
         16,
       )}) [path=${path}]`,
@@ -789,7 +789,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     waitForKernel(lck);
 
     const err = Atomics.load(lck, 0);
-    workerConsoleLog(`path_filestat_get returned ${err}`);
+    if (isDebug()) workerConsoleLog(`path_filestat_get returned ${err}`);
     if (err !== constants.WASI_ESUCCESS) {
       return err;
     }
@@ -843,7 +843,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
       view8.slice(pathPtr, pathPtr + pathLen),
     );
 
-    workerConsoleLog(
+    if (isDebug()) workerConsoleLog(
       `path_open(dirFd=${dirFd}, lookupFlags=${lookupFlags}, pathPtr=0x${pathPtr.toString(
         16,
       )}, pathLen=${pathLen}, openFlags=${openFlags}, fsRightsBase=${fsRightsBase}, fsRightsInheriting=${fsRightsInheriting}, fdFlags=${fdFlags}, openedFdPtr=0x${openedFdPtr.toString(
@@ -871,7 +871,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     waitForKernel(lck);
 
     const err = Atomics.load(lck, 0);
-    workerConsoleLog(`path_open returned ${err}`);
+    if (isDebug()) workerConsoleLog(`path_open returned ${err}`);
     if (err !== constants.WASI_ESUCCESS) {
       return err;
     }
@@ -951,7 +951,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           // Optional, only with background, start the program in a new session
           session?: boolean;
         } = JSON.parse(json);
-        workerConsoleLog(
+        if (isDebug()) workerConsoleLog(
           `${path} ${args} ${extended_env} ${background} ${redirects_ptr}, ${n_redirects}`,
         );
 
@@ -1001,7 +1001,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
               break;
             }
             default: {
-              workerConsoleLog(`Spawn: redirect type ${type} not found.`);
+              if (isDebug()) workerConsoleLog(`Spawn: redirect type ${type} not found.`);
               return {
                 exitStatus: constants.WASI_EINVAL,
                 outputSize: 0,
@@ -1009,7 +1009,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
             }
           }
           redirects.push(redirect);
-          workerConsoleLog(
+          if (isDebug()) workerConsoleLog(
             `Redirect[${i}] = type: ${redirect.type}, fd_dst: ${redirect.fd_dst}, path: ${redirect.path}, fd_src: ${redirect.fd_src}`,
           );
         }
@@ -1043,7 +1043,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         userBuffer[1] = Atomics.load(childPID, 0);
 
         if (err !== constants.WASI_ESUCCESS) {
-          workerConsoleLog(`error: spawned process returned ${err}`);
+          if (isDebug()) workerConsoleLog(`error: spawned process returned ${err}`);
           if (err === constants.WASI_ENOEXEC) {
             // If the program can't be executed, return additional output message
             userBuffer[0] = constants.WASI_ENOEXEC;
@@ -1068,14 +1068,14 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         lck[0] = -1;
 
         const { dir }: { dir: string } = JSON.parse(json);
-        workerConsoleLog(`chdir(${dir})`);
+        if (isDebug()) workerConsoleLog(`chdir(${dir})`);
 
         sendToKernel(["chdir", { dir, sharedBuffer } as ChdirArgs]);
 
         waitForKernel(lck);
 
         const err = Atomics.load(lck, 0);
-        workerConsoleLog(`chdir returned ${err}`);
+        if (isDebug()) workerConsoleLog(`chdir returned ${err}`);
 
         return {
           exitStatus: err,
@@ -1085,7 +1085,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
 
       case "getcwd": {
         const { buf_len: bufLen }: { buf_len: number } = JSON.parse(json);
-        workerConsoleLog(`getcwd(${bufLen})`);
+        if (isDebug()) workerConsoleLog(`getcwd(${bufLen})`);
 
         const sharedBuffer = new SharedArrayBuffer(4 + 4 + bufLen);
         const lck = new Int32Array(sharedBuffer, 0, 1);
@@ -1104,7 +1104,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           err === constants.EXIT_SUCCESS
             ? new TextDecoder().decode(cwd_buf.slice(0, cwd_len[0]))
             : undefined;
-        workerConsoleLog(`getcwd returned ${output}`);
+        if (isDebug()) workerConsoleLog(`getcwd returned ${output}`);
 
         // Check user buffer size is enough
         if (outputBuffer.byteLength <= cwd_len[0]) {
@@ -1129,7 +1129,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         lck[0] = -1;
 
         const { key, value }: { key: string; value: string } = JSON.parse(json);
-        workerConsoleLog(`set_env(${key}, ${value})`);
+        if (isDebug()) workerConsoleLog(`set_env(${key}, ${value})`);
         sendToKernel(["set_env", { key, value, sharedBuffer } as SetEnvArgs]);
         waitForKernel(lck);
         const err = Atomics.load(lck, 0);
@@ -1156,7 +1156,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
 
         const { echo }: { echo: string } = JSON.parse(json);
 
-        workerConsoleLog(`set_echo(${echo})`);
+        if (isDebug()) workerConsoleLog(`set_echo(${echo})`);
 
         sendToKernel([
           "set_echo",
@@ -1184,7 +1184,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
 
         const { fd }: { fd: number } = JSON.parse(json);
 
-        workerConsoleLog(`isatty(${fd})`);
+        if (isDebug()) workerConsoleLog(`isatty(${fd})`);
 
         sendToKernel(["isatty", { sharedBuffer, fd } as IsAttyArgs]);
         waitForKernel(lck);
@@ -1214,7 +1214,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         lck[0] = -1;
         pidPtr[0] = -1;
 
-        workerConsoleLog(`getpid()`);
+        if (isDebug()) workerConsoleLog(`getpid()`);
 
         sendToKernel(["getpid", { sharedBuffer } as GetPidArgs]);
         waitForKernel(lck);
@@ -1241,7 +1241,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         const sharedBuffer = new SharedArrayBuffer(4 + 4);
         const lck = new Int32Array(sharedBuffer, 0, 1);
 
-        workerConsoleLog(`event_source_fd(${eventMask})`);
+        if (isDebug()) workerConsoleLog(`event_source_fd(${eventMask})`);
 
         if (
           eventMask === constants.WASI_EXT_EVENT_NONE ||
@@ -1279,7 +1279,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         const lck = new Int32Array(sharedBuffer, 0, 1);
         lck[0] = -1;
 
-        workerConsoleLog(`attach_sigint(${fd})`);
+        if (isDebug()) workerConsoleLog(`attach_sigint(${fd})`);
 
         sendToKernel([
           "attach_sigint",
@@ -1296,7 +1296,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
       case "clean_inodes": {
         const sharedBuffer = new SharedArrayBuffer(4);
         const lck = new Int32Array(sharedBuffer, 0, 1);
-        workerConsoleLog("clean_inodes()");
+        if (isDebug()) workerConsoleLog("clean_inodes()");
         lck[0] = -1;
         sendToKernel(["clean_inodes", { sharedBuffer } as CleanInodesArgs]);
         waitForKernel(lck);
@@ -1315,7 +1315,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         const lck = new Int32Array(sharedBuffer, 0, 1);
         lck[0] = -1;
 
-        workerConsoleLog(`kill(${processId}, ${signalNumber})`);
+        if (isDebug()) workerConsoleLog(`kill(${processId}, ${signalNumber})`);
 
         sendToKernel([
           "kill",
@@ -1346,7 +1346,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         const lck = new Int32Array(sharedBuffer, 0, 1);
         lck[0] = -1;
 
-        workerConsoleLog(`signal_actions(${caught}, ${ignored})`);
+        if (isDebug()) workerConsoleLog(`signal_actions(${caught}, ${ignored})`);
 
         sendToKernel([
           "signal_actions",
@@ -1377,7 +1377,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         const lck = new Int32Array(sharedBuffer, 0, 1);
         lck[0] = -1;
 
-        workerConsoleLog(`take_signals(${wait})`);
+        if (isDebug()) workerConsoleLog(`take_signals(${wait})`);
 
         sendToKernel(["take_signals", { sharedBuffer, wait } as TakeSignalsArgs]);
         waitForKernel(lck);
@@ -1407,7 +1407,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         const lck = new Int32Array(sharedBuffer, 0, 1);
         lck[0] = -1;
 
-        workerConsoleLog(`set_timer(${value}, ${interval})`);
+        if (isDebug()) workerConsoleLog(`set_timer(${value}, ${interval})`);
 
         sendToKernel([
           "set_timer",
@@ -1429,7 +1429,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         const lck = new Int32Array(sharedBuffer, 0, 1);
         lck[0] = -1;
 
-        workerConsoleLog(`setpgid(${pid}, ${pgid})`);
+        if (isDebug()) workerConsoleLog(`setpgid(${pid}, ${pgid})`);
 
         sendToKernel(["setpgid", { sharedBuffer, pid, pgid } as SetpgidArgs]);
         waitForKernel(lck);
@@ -1462,7 +1462,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         const lck = new Int32Array(sharedBuffer, 0, 1);
         lck[0] = -1;
 
-        workerConsoleLog(`fork(${arg})`);
+        if (isDebug()) workerConsoleLog(`fork(${arg})`);
 
         const copy = memory.buffer.slice(0);
         sendToKernel(
@@ -1483,7 +1483,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         const lck = new Int32Array(sharedBuffer, 0, 1);
         lck[0] = -1;
 
-        workerConsoleLog("setsid()");
+        if (isDebug()) workerConsoleLog("setsid()");
 
         sendToKernel(["setsid", { sharedBuffer } as SetsidArgs]);
         waitForKernel(lck);
@@ -1508,7 +1508,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         const lck = new Int32Array(sharedBuffer, 0, 1);
         lck[0] = -1;
 
-        workerConsoleLog(`getpgid(${pid})`);
+        if (isDebug()) workerConsoleLog(`getpgid(${pid})`);
 
         sendToKernel(["getpgid", { sharedBuffer, pid } as GetpgidArgs]);
         waitForKernel(lck);
@@ -1539,7 +1539,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         const lck = new Int32Array(sharedBuffer, 0, 1);
         lck[0] = -1;
 
-        workerConsoleLog(`waitpid(${pid}, ${options})`);
+        if (isDebug()) workerConsoleLog(`waitpid(${pid}, ${options})`);
 
         sendToKernel([
           "waitpid",
@@ -1569,7 +1569,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         const lck = new Int32Array(sharedBuffer, 0, 1);
         const sharedArgBuffer = new Uint8Array(sharedBuffer, 4, size);
 
-        workerConsoleLog(`ioctl(${fd}, ${cmd})`);
+        if (isDebug()) workerConsoleLog(`ioctl(${fd}, ${cmd})`);
 
         lck[0] = -1;
         if (rw === utils.ioc.IOWR || rw === utils.ioc.IOW)
@@ -1634,7 +1634,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           view8.slice(data, data + data_len),
         );
 
-        workerConsoleLog(
+        if (isDebug()) workerConsoleLog(
           `mount(${source_fd}, "${sourcePath}", ${source_len}, ${target_fd}, "${targetPath}", ${target_len}, "${filesystemType}", ${filesystemtype_len}, ${mountflags}, "${data_}", ${data_len})`,
         );
 
@@ -1658,7 +1658,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         waitForKernel(lck);
         const exitStatus = Atomics.load(lck, 0);
 
-        workerConsoleLog(`mount returned ${exitStatus}`);
+        if (isDebug()) workerConsoleLog(`mount returned ${exitStatus}`);
 
         return {
           exitStatus,
@@ -1680,7 +1680,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           view8.slice(path, path + path_len),
         );
 
-        workerConsoleLog(`umount("${path_}", ${path_len}`);
+        if (isDebug()) workerConsoleLog(`umount("${path_}", ${path_len}`);
 
         const sharedBuffer = new SharedArrayBuffer(4);
         const lck = new Int32Array(sharedBuffer, 0, 1);
@@ -1697,7 +1697,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         waitForKernel(lck);
         const exitStatus = Atomics.load(lck, 0);
 
-        workerConsoleLog(`umount returned ${exitStatus}`);
+        if (isDebug()) workerConsoleLog(`umount returned ${exitStatus}`);
 
         return {
           exitStatus,
@@ -1708,7 +1708,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         const args: Omit<SocketArgs, "sharedBuffer"> = JSON.parse(json);
         const size = outputBuffer.byteLength & ~3;
 
-        workerConsoleLog(`socket(${json})`);
+        if (isDebug()) workerConsoleLog(`socket(${json})`);
 
         const sharedBuffer = new SharedArrayBuffer(4 + size);
         const lck = new Int32Array(sharedBuffer, 0, 1);
@@ -1732,7 +1732,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           dev: number;
         } = JSON.parse(json);
 
-        workerConsoleLog(`mknod("${path}", ${dev})`);
+        if (isDebug()) workerConsoleLog(`mknod("${path}", ${dev})`);
 
         const sharedBuffer = new SharedArrayBuffer(4);
         const lck = new Int32Array(sharedBuffer, 0, 1);
@@ -1750,7 +1750,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         waitForKernel(lck);
         const exitStatus = Atomics.load(lck, 0);
 
-        workerConsoleLog(`mknod returned ${exitStatus}`);
+        if (isDebug()) workerConsoleLog(`mknod returned ${exitStatus}`);
         return {
           exitStatus,
           outputSize: 0,
@@ -1773,7 +1773,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         const lck = new Int32Array(sharedBuffer, 0, 1);
         lck[0] = -1;
 
-        workerConsoleLog(`statfs(${path})`);
+        if (isDebug()) workerConsoleLog(`statfs(${path})`);
 
         sendToKernel(["statfs", { sharedBuffer, path } as StatfsArgs]);
         waitForKernel(lck);
@@ -1788,7 +1788,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
       case "uname": {
         const { buf_len, name_type }: { buf_len: number; name_type: number } =
           JSON.parse(json);
-        workerConsoleLog(`uname(${buf_len})`);
+        if (isDebug()) workerConsoleLog(`uname(${buf_len})`);
 
         const sharedBuffer = new SharedArrayBuffer(4 + 4 + buf_len);
         const lck = new Int32Array(sharedBuffer, 0, 1);
@@ -1807,7 +1807,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           err === constants.EXIT_SUCCESS
             ? new TextDecoder().decode(nameBuf.slice(0, nameLen[0]))
             : undefined;
-        workerConsoleLog(`uname returned ${output}`);
+        if (isDebug()) workerConsoleLog(`uname returned ${output}`);
 
         // Check user buffer size is enough
         if (outputBuffer.byteLength <= nameLen[0]) {
@@ -1827,7 +1827,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
       }
 
       default: {
-        workerConsoleLog(`Special command ${command} not found.`);
+        if (isDebug()) workerConsoleLog(`Special command ${command} not found.`);
         throw Error(`Special command '${command} not found.`);
       }
     }
@@ -1841,7 +1841,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     bufferLen: number,
     bufferUsedPtr: ptr,
   ) {
-    workerConsoleLog(
+    if (isDebug()) workerConsoleLog(
       `path_readlink(${fd}, ${pathPtr}, ${pathLen}, ${bufferPtr}, ${bufferLen}, ${bufferUsedPtr})`,
     );
     const view8 = new Uint8Array(memory.buffer);
@@ -1849,7 +1849,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     const path = new TextDecoder().decode(
       view8.slice(pathPtr, pathPtr + pathLen),
     );
-    workerConsoleLog(`path is ${path}, buffer_len = ${bufferLen}, fd = ${fd}`);
+    if (isDebug()) workerConsoleLog(`path is ${path}, buffer_len = ${bufferLen}, fd = ${fd}`);
     // special case, path_readlink is used for spawning subprocesses
     if (path[0] === "!") {
       const outputBuffer =
@@ -1897,7 +1897,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
   }
 
   function path_remove_directory(fd: number, pathPtr: ptr, pathLen: number) {
-    workerConsoleLog(`path_remove_directory(${fd}, ${pathPtr}, ${pathLen})`);
+    if (isDebug()) workerConsoleLog(`path_remove_directory(${fd}, ${pathPtr}, ${pathLen})`);
 
     const view8 = new Uint8Array(memory.buffer);
 
@@ -1934,7 +1934,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
       view8.slice(newPathPtr, newPathPtr + newPathLen),
     );
 
-    workerConsoleLog(
+    if (isDebug()) workerConsoleLog(
       `path_rename(${oldFd}, ${oldPath}, ${oldPathLen}, ${newFd}, ${newPath}, ${newPathLen})`,
     );
 
@@ -1951,7 +1951,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
   }
 
   function path_unlink_file(fd: number, pathPtr: ptr, pathLen: number) {
-    workerConsoleLog(`path_unlink_file(${fd}, ${pathPtr}, ${pathLen})`);
+    if (isDebug()) workerConsoleLog(`path_unlink_file(${fd}, ${pathPtr}, ${pathLen})`);
 
     const view8 = new Uint8Array(memory.buffer);
 
@@ -1991,7 +1991,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
   }
 
   function fd_prestat_get(fd: number, buf: ptr) {
-    workerConsoleLog(`fd_prestat_get(${fd}, 0x${buf.toString(16)})`);
+    if (isDebug()) workerConsoleLog(`fd_prestat_get(${fd}, 0x${buf.toString(16)})`);
     const view = new DataView(memory.buffer);
 
     const sharedBuffer = new SharedArrayBuffer(4 + 4 + 1); // lock, name length, preopen_type
@@ -2007,17 +2007,17 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     if (err === constants.WASI_ESUCCESS) {
       view.setUint8(buf, fileType[0]);
       view.setUint32(buf + 4, nameLen[0], true);
-      workerConsoleLog(
+      if (isDebug()) workerConsoleLog(
         `fd_prestat_get returned filetype type ${fileType[0]} of size ${nameLen[0]}`,
       );
     } else {
-      workerConsoleLog(`fd_prestat_get returned ${err}`);
+      if (isDebug()) workerConsoleLog(`fd_prestat_get returned ${err}`);
     }
     return err;
   }
 
   function fd_prestat_dir_name(fd: number, pathPtr: ptr, pathLen: number) {
-    workerConsoleLog(
+    if (isDebug()) workerConsoleLog(
       `fd_prestat_dir_name(${fd}, 0x${pathPtr.toString(16)}, ${pathLen})`,
     );
     const view8 = new Uint8Array(memory.buffer);
@@ -2039,7 +2039,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     const pathStr = new TextDecoder().decode(
       view8.slice(pathPtr, pathPtr + pathLen),
     );
-    workerConsoleLog(
+    if (isDebug()) workerConsoleLog(
       `prestat returned ${err}, "${pathStr}" of size ${pathLen}`,
     );
     return err;
@@ -2050,7 +2050,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
   }
 
   function fd_filestat_set_size(fd: number, size: bigint) {
-    workerConsoleLog(`fd_filestat_set_size(${fd}, ${size})`);
+    if (isDebug()) workerConsoleLog(`fd_filestat_set_size(${fd}, ${size})`);
 
     const sharedBuffer = new SharedArrayBuffer(4);
     const lck = new Int32Array(sharedBuffer, 0, 1);
@@ -2076,7 +2076,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     newPathPtr: ptr,
     newPathLen: number,
   ) {
-    workerConsoleLog(
+    if (isDebug()) workerConsoleLog(
       `path_symlink(0x${oldPathPtr.toString(
         16,
       )}, ${oldPathLen}, ${newFd}, 0x${newPathPtr.toString(16)}, ${newPathLen})`,
@@ -2089,7 +2089,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     const newPath = new TextDecoder().decode(
       view8.slice(newPathPtr, newPathPtr + newPathLen),
     );
-    workerConsoleLog(`path_symlink: ${newPath} --> ${oldPath}`);
+    if (isDebug()) workerConsoleLog(`path_symlink: ${newPath} --> ${oldPath}`);
 
     const sharedBuffer = new SharedArrayBuffer(4); // lock
     const lck = new Int32Array(sharedBuffer, 0, 1);
@@ -2108,7 +2108,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     waitForKernel(lck);
 
     let err = Atomics.load(lck, 0);
-    workerConsoleLog(`path_symlink returned ${err}`);
+    if (isDebug()) workerConsoleLog(`path_symlink returned ${err}`);
     return err;
   }
 
@@ -2121,7 +2121,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     newPathPtr: ptr,
     newPathLen: number,
   ) {
-    workerConsoleLog(
+    if (isDebug()) workerConsoleLog(
       `path_link(${oldFd}, ${oldFlags}, ${oldPathPtr}, ${oldPathLen}, ${newFd}, ${newPathPtr}, ${newPathLen})`,
     );
 
@@ -2134,7 +2134,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
       view8.slice(newPathPtr, newPathPtr + newPathLen),
     );
 
-    workerConsoleLog(`path_link: ${newPath} -> ${oldPath}`);
+    if (isDebug()) workerConsoleLog(`path_link: ${newPath} -> ${oldPath}`);
 
     const sharedBuffer = new SharedArrayBuffer(4); // lock
     const lck = new Int32Array(sharedBuffer, 0, 1);
@@ -2163,7 +2163,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     nSubscriptions: number,
     nEvents: ptr,
   ) {
-    workerConsoleLog(
+    if (isDebug()) workerConsoleLog(
       `poll_oneoff(${subscriptionsPtr}, ${eventsPtr}, ${nSubscriptions}, ${nEvents})`,
     );
     const view = new DataView(memory.buffer);
@@ -2199,7 +2199,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
 
           const absolute = subClockFlags === 1;
 
-          workerConsoleLog(
+          if (isDebug()) workerConsoleLog(
             `clockId = ${clockId}, timeout = ${timeout}, precision = ${precision}, absolute = ${absolute}`,
           );
 
@@ -2228,7 +2228,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           const fd = view.getUint32(subscriptionsPtr, true);
           subscriptionsPtr += 32; // file descriptor offset + subscription padding
 
-          workerConsoleLog(`read data from fd = ${fd}`);
+          if (isDebug()) workerConsoleLog(`read data from fd = ${fd}`);
 
           fdSub = { fd } as FdReadWriteSub;
 
@@ -2279,7 +2279,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
   }
 
   const placeholder = () => {
-    workerConsoleLog(
+    if (isDebug()) workerConsoleLog(
       `> Entering stub ${new Error().stack.split("\n")[2].trim().split(" ")[1]}`,
     );
     return constants.WASI_ESUCCESS;
@@ -2298,7 +2298,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
   }
 
   function fd_fdstat_set_flags(fd: number, flags: number) {
-    workerConsoleLog(`fd_fdstat_set_flags(${fd}, ${flags})`);
+    if (isDebug()) workerConsoleLog(`fd_fdstat_set_flags(${fd}, ${flags})`);
 
     const sharedBuffer = new SharedArrayBuffer(4); // lock
     const lck = new Int32Array(sharedBuffer, 0, 1);
@@ -2311,14 +2311,14 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     waitForKernel(lck);
 
     const err = Atomics.load(lck, 0);
-    workerConsoleLog(`fd_fdstat_set_flags returned error: ${err}`);
+    if (isDebug()) workerConsoleLog(`fd_fdstat_set_flags returned error: ${err}`);
 
     return err;
   }
 
   function fd_renumber(fd: number, newFd: number) {
     // We ignore WASI spec, fd_renumber behaves like dup2 in unix
-    workerConsoleLog(`fd_renumber(${fd}, ${newFd})`);
+    if (isDebug()) workerConsoleLog(`fd_renumber(${fd}, ${newFd})`);
 
     const sharedBuffer = new SharedArrayBuffer(4); // lock
     const lck = new Int32Array(sharedBuffer, 0, 1);
@@ -2331,12 +2331,12 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     waitForKernel(lck);
 
     const err = Atomics.load(lck, 0);
-    workerConsoleLog(`fd_renumber returned ${err}`);
+    if (isDebug()) workerConsoleLog(`fd_renumber returned ${err}`);
     return err;
   }
 
   function fd_tell(fd: number, pos: ptr) {
-    workerConsoleLog(`fd_tell(${fd}, 0x${pos.toString(16)})`);
+    if (isDebug()) workerConsoleLog(`fd_tell(${fd}, 0x${pos.toString(16)})`);
     const view = new DataView(memory.buffer);
 
     const sharedBuffer = new SharedArrayBuffer(8 + 4); // offset, lock
@@ -2350,9 +2350,9 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     const err = Atomics.load(lck, 0);
     if (err === constants.WASI_ESUCCESS) {
       view.setBigUint64(pos, offset[0], true);
-      workerConsoleLog(`fd_tell returned offset: ${offset[0]}`);
+      if (isDebug()) workerConsoleLog(`fd_tell returned offset: ${offset[0]}`);
     } else {
-      workerConsoleLog(`fd_tell returned error: ${err}`);
+      if (isDebug()) workerConsoleLog(`fd_tell returned error: ${err}`);
     }
     return err;
   }
@@ -2366,7 +2366,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     st_mtim: bigint,
     fst_flags: number,
   ) {
-    workerConsoleLog(
+    if (isDebug()) workerConsoleLog(
       `path_filestat_set_times(${fd}, ${flags}, ${path}, ${path_len}, ${st_atim}, ${st_mtim}, ${fst_flags})`,
     );
     const view8 = new Uint8Array(memory.buffer);
@@ -2389,7 +2389,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     ]);
     waitForKernel(lck);
     const err = Atomics.load(lck, 0);
-    workerConsoleLog(`path_filestat_set_times returned ${err}`);
+    if (isDebug()) workerConsoleLog(`path_filestat_set_times returned ${err}`);
     return err;
   }
 
@@ -2423,7 +2423,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     st_mtim: bigint,
     fst_flags: number,
   ) {
-    workerConsoleLog(
+    if (isDebug()) workerConsoleLog(
       `fd_filestat_set_times(${fd}, ${st_atim}, ${st_mtim}, ${fst_flags})`,
     );
     const sharedBuffer = new SharedArrayBuffer(4);
@@ -2441,7 +2441,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     ]);
     waitForKernel(lck);
     const err = Atomics.load(lck, 0);
-    workerConsoleLog(`fd_filestat_set_times returned ${err}`);
+    if (isDebug()) workerConsoleLog(`fd_filestat_set_times returned ${err}`);
     return err;
   }
 
@@ -2498,7 +2498,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
 
 function WASIThreads(): WASIThreadsCallbacks {
   function thread_spawn(startArgs: ptr): number {
-    workerConsoleLog(`thread_spawn for pid ${myself}`);
+    if (isDebug()) workerConsoleLog(`thread_spawn for pid ${myself}`);
     const sharedBuffer = new SharedArrayBuffer(4);
     const lck = new Int32Array(sharedBuffer, 0, 1);
     lck[0] = -1;
@@ -2518,7 +2518,7 @@ function WASIThreads(): WASIThreadsCallbacks {
 
 async function startThread(module: WebAssembly.Module, moduleImports: WASIModuleImports) {
   moduleImports.env = { memory };
-  workerConsoleLog(`WebAssembly.instantiate thread`);
+  if (isDebug()) workerConsoleLog(`WebAssembly.instantiate thread`);
   const instance = await instantiate(module, moduleImports);
 
   // @ts-ignore
@@ -2560,7 +2560,7 @@ async function importWasmModule(
       await startThread(module, moduleImports);
       doExit(0);
     } catch (error) {
-      workerConsoleLog(`Error while starting thread: ${error}`)
+      if (isDebug()) workerConsoleLog(`Error while starting thread: ${error}`)
       doExit(255);
     }
 
@@ -2568,7 +2568,7 @@ async function importWasmModule(
   }
 
   if (memoryInfo?.isShared) {
-    workerConsoleLog("Process will use shared memory");
+    if (isDebug()) workerConsoleLog("Process will use shared memory");
     memory = new WebAssembly.Memory({
       initial: memoryInfo.pages,
       maximum: 65536,
@@ -2577,7 +2577,7 @@ async function importWasmModule(
     moduleImports.env = { memory };
   }
 
-  workerConsoleLog("WebAssembly.instantiate");
+  if (isDebug()) workerConsoleLog("WebAssembly.instantiate");
 
   instance = await instantiate(module, moduleImports);
   if (!memoryInfo?.isShared)
@@ -2602,21 +2602,21 @@ async function importWasmModule(
     instance.exports._start();
     doExit(0);
   } catch (error: any) {
-    workerConsoleLog(`error: ${error}`);
+    if (isDebug()) workerConsoleLog(`error: ${error}`);
     doExit(255);
   }
 }
 
 async function start_wasm() {
   if (started && mod) {
-    workerConsoleLog("Loading a module");
+    if (isDebug()) workerConsoleLog("Loading a module");
     try {
       await importWasmModule(mod, WASI);
     } catch (err) {
-      workerConsoleLog(`Failed instantiating WASM module: ${err}`);
+      if (isDebug()) workerConsoleLog(`Failed instantiating WASM module: ${err}`);
       doExit(255);
     }
-    workerConsoleLog("done.");
+    if (isDebug()) workerConsoleLog("done.");
   } else {
     setTimeout(() => {
       start_wasm();
