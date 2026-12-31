@@ -53,6 +53,7 @@ import {
   UmountArgs,
   MknodArgs,
   UnameArgs,
+  StatfsArgs,
   ThreadSpawnArgs,
 } from "./types.js";
 import { ModuleMemoryInfo } from "./memory-import.js";
@@ -1629,6 +1630,35 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         return {
           exitStatus,
           outputSize: 0,
+        };
+      }
+      case "statfs": {
+        // Size of the filesystem that contains an absolute path, in bytes:
+        // uint64 total, uint64 free
+        const outputSize = 16;
+        if (outputBuffer.byteLength < outputSize) {
+          return {
+            exitStatus: constants.WASI_ENOBUFS,
+            outputSize: 0,
+          };
+        }
+
+        const { path }: { path: string } = JSON.parse(json);
+
+        const sharedBuffer = new SharedArrayBuffer(8 + outputSize);
+        const lck = new Int32Array(sharedBuffer, 0, 1);
+        lck[0] = -1;
+
+        workerConsoleLog(`statfs(${path})`);
+
+        sendToKernel(["statfs", { sharedBuffer, path } as StatfsArgs]);
+        Atomics.wait(lck, 0, -1);
+
+        outputBuffer.set(new Uint8Array(sharedBuffer, 8, outputSize), 0);
+
+        return {
+          exitStatus: Atomics.load(lck, 0),
+          outputSize,
         };
       }
       case "uname": {

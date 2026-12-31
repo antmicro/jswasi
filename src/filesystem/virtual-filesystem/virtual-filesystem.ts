@@ -12,6 +12,7 @@ import {
   Dirent,
   OpenFlags,
   LookupFlags,
+  FilesystemSpace,
 } from "../filesystem.js";
 import * as constants from "../../constants.js";
 // @ts-ignore
@@ -72,6 +73,19 @@ export class VirtualFilesystem implements Filesystem {
 
   fsname(): string {
     return "VirtualFilesystem";
+  }
+
+  // Files are in memory. The amount of free memory is known only in browsers
+  // that support performance.memory, see /proc/meminfo.
+  async getSpace(): Promise<FilesystemSpace> {
+    let used = 0;
+    for (const inode of this.virtualFs._iNodeMgr._iNodes.values())
+      if (inode instanceof vfs.File) used += inode.getData().byteLength;
+
+    const memory = (performance as any).memory;
+    const free =
+      memory === undefined ? 0 : memory.jsHeapSizeLimit - memory.usedJSHeapSize;
+    return { total: used + free, free };
   }
 
   async mkdirat(desc: Descriptor | undefined, path: string): Promise<number> {

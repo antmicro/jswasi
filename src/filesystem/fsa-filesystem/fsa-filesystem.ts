@@ -6,7 +6,8 @@ import {
   Fdflags,
   OpenFlags,
   LookupFlags,
-  getInodeRandom
+  getInodeRandom,
+  FilesystemSpace,
 } from "../filesystem.js";
 import { stringToBool, basename, dirname } from "../../utils.js";
 import * as constants from "../../constants.js";
@@ -46,6 +47,12 @@ export class FsaFilesystem implements Filesystem {
 
   fsname(): string {
     return "FsaFilesystem";
+  }
+
+  // All filesystems of this type share the storage of the page
+  async getSpace(): Promise<FilesystemSpace> {
+    const { quota = 0, usage = 0 } = await navigator.storage.estimate();
+    return { total: quota, free: Math.max(0, quota - usage) };
   }
 
   private getRootHandle(): FileSystemDirectoryHandle {

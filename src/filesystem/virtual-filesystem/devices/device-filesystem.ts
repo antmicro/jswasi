@@ -16,6 +16,7 @@ import {
   Rights,
   Fdflags,
   Descriptor,
+  FilesystemSpace,
 } from "../../filesystem.js";
 import { FifoDescriptor } from "./fifo.js";
 import { DriverManager, major } from "./driver-manager.js";
@@ -35,6 +36,10 @@ export class DeviceFilesystem extends VirtualFilesystem {
 
   override fsname(): string {
     return "DeviceFilesystem";
+  }
+
+  override async getSpace(): Promise<FilesystemSpace> {
+    return { total: 0, free: 0 };
   }
 
   override async mknodat(

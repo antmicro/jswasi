@@ -4,6 +4,7 @@ import { DriverManager } from "../../src/filesystem/virtual-filesystem/devices/d
 import { ProcFilesystem } from "../../src/filesystem/proc-filesystem/proc-filesystem";
 import { TopLevelFs } from "../../src/filesystem/top-level-fs";
 import { VirtualFilesystem } from "../../src/filesystem/virtual-filesystem/virtual-filesystem";
+import syscallCallback from "../../src/syscalls";
 import * as constants from "../../src/constants";
 
 // Programs for Linux have to understand these files
@@ -171,6 +172,30 @@ describe("Test format of proc files", () => {
     expect(await read("/proc/mounts")).toBe(mounts);
     expect(await read("/proc/self/mounts")).toBe(mounts);
     expect(await read("/proc/filesystems")).toContain("nodev\tvfs\n");
+  });
+
+  test("Size of a filesystem should be available", async () => {
+    const statfs = async (path: string) => {
+      const sharedBuffer = new SharedArrayBuffer(24);
+      await syscallCallback(
+        { data: [pid, "statfs", { sharedBuffer, path }] } as MessageEvent, manager
+      );
+      return [
+        new Int32Array(sharedBuffer, 0, 1)[0],
+        ...Array.from(new BigUint64Array(sharedBuffer, 8, 2), Number),
+      ];
+    };
+
+    (performance as any).memory = { jsHeapSizeLimit: 1000, usedJSHeapSize: 400 };
+    expect(await statfs("/program")).toEqual(
+      [constants.WASI_ESUCCESS, 600 + EMPTY_MODULE.byteLength, 600]
+    );
+    delete (performance as any).memory;
+    expect(await statfs("/")).toEqual(
+      [constants.WASI_ESUCCESS, EMPTY_MODULE.byteLength, 0]
+    );
+    expect(await statfs("/proc")).toEqual([constants.WASI_ESUCCESS, 0, 0]);
+    expect((await statfs("/missing"))[0]).toBe(constants.WASI_ENOENT);
   });
 
   test("CPU time of all processes should be reported", async () => {

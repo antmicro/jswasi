@@ -47,6 +47,7 @@ import {
   UmountArgs,
   MknodArgs,
   UnameArgs,
+  StatfsArgs,
   UnameNameType,
   ThreadSpawnArgs,
 } from "./types.js";
@@ -1487,6 +1488,24 @@ async function handleSyscall(
       Atomics.store(lck, 0, await processManager.filesystem.mknodat(undefined, path, dev, processId));
       Atomics.notify(lck, 0);
 
+      break;
+    }
+    case "statfs": {
+      const { sharedBuffer, path } = data as StatfsArgs;
+      const lck = new Int32Array(sharedBuffer, 0, 1);
+      const sizes = new BigUint64Array(sharedBuffer, 8, 2);
+
+      const { err, space } = await processManager.filesystem.getSpace(
+        path,
+        processId
+      );
+      if (space !== undefined) {
+        sizes[0] = BigInt(Math.floor(space.total));
+        sizes[1] = BigInt(Math.floor(space.free));
+      }
+
+      Atomics.store(lck, 0, err);
+      Atomics.notify(lck, 0);
       break;
     }
     case "uname": {

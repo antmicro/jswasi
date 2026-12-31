@@ -8,6 +8,7 @@ import {
   LookupFlags,
   Fdflags,
   Rights,
+  FilesystemSpace,
 } from "./filesystem.js";
 import * as constants from "../constants.js";
 import { dirname, basename, realpath } from "../utils.js";
@@ -548,6 +549,20 @@ export class TopLevelFs {
 
     const { err, content } = await __desc.read_str();
     return { err, path: content };
+  }
+
+  // Get the size of the filesystem that the path is on
+  async getSpace(
+    path: string,
+    workerId: number = -1
+  ): Promise<{ err: number; space?: FilesystemSpace }> {
+    const { err, fs } = await this.getDescInfo(
+      path,
+      workerId,
+      constants.WASI_LOOKUPFLAGS_SYMLINK_FOLLOW
+    );
+    if (err !== constants.WASI_ESUCCESS) return { err };
+    return { err, space: (await fs.getSpace?.()) ?? { total: 0, free: 0 } };
   }
 
   getMounts(): Record<string, Filesystem> {

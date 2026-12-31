@@ -316,6 +316,11 @@ export const enum UnameNameType {
   UserAgent
 }
 
+export type StatfsArgs = {
+  sharedBuffer: SharedArrayBuffer;
+  path: string;
+};
+
 export type UnameArgs = {
   sharedBuffer: SharedArrayBuffer;
   nameType: number;

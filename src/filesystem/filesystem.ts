@@ -556,8 +556,13 @@ export abstract class AbstractDeviceDescriptor extends AbstractDescriptor {
   }
 }
 
+// Sizes in bytes
+export type FilesystemSpace = { total: number; free: number };
+
 export interface Filesystem {
   fsname(): string;
+  // Filesystems without it do not store any data
+  getSpace?(): Promise<FilesystemSpace>;
   mkdirat(desc: Descriptor | undefined, path: string): Promise<number>;
   getFilestat(path: string): Promise<{ err: number; filestat: Filestat }>;
   // missing path_link
