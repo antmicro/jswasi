@@ -63,6 +63,9 @@ $(third_party_dist_dir)/%.js: $(third_party_work_dir)/%.js | $(third_party_dist_
 	cp $< $@
 
 ifdef MINIFY
+$(third_party_dist_dir)/hterm.js: $(third_party_work_dir)/hterm.js | $(third_party_dist_dir)
+	esbuild --minify --allow-overwrite $< --outfile=$@
+
 index := $(assets_dir)/index.html
 $(work_dir)/service-worker-minified.js: $(work_dir)/service-worker.js | $(work_dir)
 	cd $(work_dir) && \
@@ -71,7 +74,7 @@ $(work_dir)/service-worker-minified.js: $(work_dir)/service-worker.js | $(work_d
 
 $(work_dir)/process-minified.js: $(work_dir)/process.js | $(work_dir)
 	cd $(work_dir) && \
-	echo 'export default URL.createObjectURL(new Blob([(function(){' > process-minified.js && \
+	echo 'export default URL.createObjectURL(new Blob(["//# allFunctionsCalledOnLoad\\n"+(function(){' > process-minified.js && \
 	esbuild $(ESBUILD_ARGS) ./process.js >> process-minified.js && \
 	echo '}).toString().slice(11,-1)], {type:"text/javascript"}))' >> process-minified.js
 
@@ -85,9 +88,9 @@ $(work_dir)/jswasi-minified.js: $(work_dir)/jswasi.js $(work_dir)/process-minifi
 $(dist_dir)/jswasi.js: $(work_dir)/process-minified.js $(work_dir)/jswasi-minified.js $(work_dir)/service-worker-minified.js | $(dist_dir)
 	echo 'if(typeof window==="undefined"){' > $@
 	cat $(work_dir)/service-worker-minified.js >> $@
-	echo '}else{' >> $@
+	echo '}else{(()=>{' >> $@
 	cat $(work_dir)/jswasi-minified.js >> $@
-	echo '}' >> $@
+	echo '})()}' >> $@
 else
 index := $(assets_dir)/index-module.html
 $(dist_dir)/%.js: $(work_dir)/%.js | $(dist_dir)
