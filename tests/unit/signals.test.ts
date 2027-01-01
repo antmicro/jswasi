@@ -260,6 +260,20 @@ describe("Test interrupting syscalls", () => {
     expect(await wait).toBe(bit(WASI_SIGTERM));
   });
 
+  test("Pending signal should not stop a read that has data", async () => {
+    await setActions(pid, bit(WASI_SIGUSR1));
+    const { desc, fd } = await openFifo(pid, "/ready", constants.WASI_EXT_RIGHTS_STDIN);
+    const { desc: writer } = await tfs.open(
+      "/ready", 0, 0, 0, constants.WASI_EXT_RIGHTS_STDOUT, constants.WASI_EXT_RIGHTS_STDOUT
+    );
+    await writer.write(Uint8Array.of(1, 2).buffer);
+    await kill(pid, WASI_SIGUSR1);
+    const { err, out } = await syscall(pid, "fd_read", { fd, len: 8 });
+    expect([err, out[0]]).toEqual([WASI_ESUCCESS, 2]);
+    expect((await syscall(pid, "fd_read", { fd, len: 8 })).err).toBe(WASI_EINTR);
+    expect(desc).toBeDefined();
+  });
+
   test("Blocking syscalls should not start if there is a pending signal", async () => {
     await kill(pid, WASI_SIGTERM);
     const { fd } = await openFifo(pid, "/dev/fifo", constants.WASI_EXT_RIGHTS_STDIN);

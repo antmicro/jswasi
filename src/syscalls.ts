@@ -69,8 +69,9 @@ declare global {
   }
 }
 
-// Only processes that catch signals can get EINTR from them
-const INTERRUPTIBLE_SYSCALLS = ["fd_read", "fd_write", "poll_oneoff", "waitpid"];
+// Only processes that catch signals can get EINTR from them. Reads and writes
+// also do, but only if they have to wait.
+const INTERRUPTIBLE_SYSCALLS = ["poll_oneoff", "waitpid"];
 
 // Syscalls that threads make for the whole process
 const PROCESS_SYSCALLS = [

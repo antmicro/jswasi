@@ -1057,6 +1057,8 @@ export default class ProcessManager {
       process.shouldRestart = false;
       const promise = operation();
       process.interrupt = interrupt;
+      // The signal came earlier, so this is only for operations that wait
+      if (process.pendingSignals !== 0) interrupt();
       let result: T;
       try {
         result = await promise;
