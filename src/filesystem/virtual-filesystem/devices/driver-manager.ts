@@ -4,6 +4,7 @@ import { MemoryDeviceDriver } from "./mem-devices.js";
 import { HtermDeviceDriver } from "../terminals/hterm-terminal.js";
 import { PtyDriver } from "../terminals/pty.js";
 import { WgetDeviceDriver } from "./wget-device.js";
+import { FramebufferDeviceDriver } from "./framebuffer.js";
 import { WebsocketDeviceDriver } from "./websocket-device.js";
 import { Descriptor, Fdflags, Rights } from "../../filesystem.js";
 import ProcessManager from "../../../process-manager.js";
@@ -20,6 +21,7 @@ export const enum major {
   // The terminal of the process that opens the device, it has no driver
   MAJ_TTY = 4,
   MAJ_PTY = 5,
+  MAJ_FRAMEBUFFER = 6,
 }
 
 export class DriverManager {
@@ -59,11 +61,17 @@ export class DriverManager {
     if (err !== constants.WASI_ESUCCESS)
       return err;
 
+    const __framebufferDriver = new FramebufferDeviceDriver();
+    err = await __framebufferDriver.initDriver({ devfs });
+    if (err !== constants.WASI_ESUCCESS)
+      return err;
+
     this.drivers[major.MAJ_MEMORY] = __memDriver;
     this.drivers[major.MAJ_HTERM] = __htermDriver;
     this.drivers[major.MAJ_WGET] = __wgetDriver;
     this.drivers[major.MAJ_WEBSOCKET] = __websocketDriver;
     this.drivers[major.MAJ_PTY] = __ptyDriver;
+    this.drivers[major.MAJ_FRAMEBUFFER] = __framebufferDriver;
 
     return constants.WASI_ESUCCESS;
   }

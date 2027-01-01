@@ -10,6 +10,7 @@ import {
 } from "./filesystem/virtual-filesystem/devices/driver-manager.js";
 import { Terminal, TerminalDriver } from "./filesystem/virtual-filesystem/terminals/terminal.js";
 import { HtermDeviceDriver } from "./filesystem/virtual-filesystem/terminals/hterm-terminal.js";
+import { FramebufferDeviceDriver } from "./filesystem/virtual-filesystem/devices/framebuffer.js";
 import {
   getWasmImportedMemoryInfo,
   ModuleMemoryInfo,
@@ -578,10 +579,17 @@ export default class ProcessManager {
         env,
         program.memoryInfo,
         this.processInfos[id].signalState,
+        this.framebufferMemory,
       ]);
     }
 
     return id;
+  }
+
+  // Undefined if the page does not provide a canvas
+  private get framebufferMemory(): SharedArrayBuffer | undefined {
+    const driver = this.driverManager.getDriver(major.MAJ_FRAMEBUFFER);
+    return (driver as FramebufferDeviceDriver)?.framebuffer?.buffer;
   }
 
   // Start a background copy of the process. `memory` is a copy of its memory,
@@ -612,6 +620,11 @@ export default class ProcessManager {
     child.ignoredSignals = parent.ignoredSignals;
     child.args = parent.args;
     child.module = parent.module;
+    for (const field of [
+      constants.FRAMEBUFFER_MAPPING_ADDRESS,
+      constants.FRAMEBUFFER_MAPPING_LENGTH,
+    ])
+      child.signalState[field] = Atomics.load(parent.signalState, field);
     child.memoryInfo = parent.memoryInfo;
     this.processInfos[id] = child;
     parent.children.push(id);
@@ -627,6 +640,7 @@ export default class ProcessManager {
         child.env,
         child.memoryInfo,
         child.signalState,
+        this.framebufferMemory,
         memory,
         arg,
       ],
@@ -687,6 +701,7 @@ export default class ProcessManager {
       process.env,
       process.memoryInfo,
       process.signalState,
+      this.framebufferMemory,
     ]);
 
     return id;

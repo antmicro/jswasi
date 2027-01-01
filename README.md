@@ -55,6 +55,14 @@ As for the embed mode, the `dist/jswasi.js` module exposes a `Jswasi` object tha
 - `tearDown`: This function accepts one parameter - a print feedback callback. This function can be used to clean all persistent elements of the application without interracting with the kernel in case the kernel enters an unrecoverable state.
 - `attachDevice`: Allows to pass an object representing a device to the kernel. This function should be called before calling `init`. Using it to provide devices to a working runtime isn't properly tested and will most likely cause problems.
 
+  The second parameter is the type of the device:
+  - `1`: a terminal, `{ terminal }` with an hterm object
+  - `6`: a framebuffer, `{ canvas }` with a canvas whose size is the resolution. Programs can use it as `/dev/fb0`, like in Linux: 32 bits per pixel, `write`, `mmap` and `ioctl`. The device does not exist if there is no canvas.
+
+  ```js
+  await jswasi.attachDevice({ canvas: document.querySelector("canvas") }, 6);
+  ```
+
 In the minified mode, the `Jswasi` object is defined as a `window` object property instead.
 
 # Configuration

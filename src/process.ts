@@ -61,6 +61,7 @@ import {
   StatfsArgs,
   ThreadSpawnArgs,
 } from "./types.js";
+import { FramebufferMapping } from "./framebuffer-mapping.js";
 import { ModuleMemoryInfo } from "./memory-import.js";
 
 type ptr = number;
@@ -226,15 +227,19 @@ let memoryInfo: ModuleMemoryInfo | null;
 let threadStartArgs: ptr | undefined = undefined;
 let signalState: Int32Array | undefined = undefined;
 let instance: WebAssembly.Instance | undefined = undefined;
+// Undefined if there is no framebuffer
+let framebufferMapping: FramebufferMapping | undefined = undefined;
 // Set in a child created by fork: a copy of the memory of the parent and the
 // argument of wasi_fork_start
 let forkState: { memory: ArrayBuffer; arg: number } | undefined = undefined;
 
 onmessage = async (e) => {
   if (!started) {
+    let framebuffer: SharedArrayBuffer | undefined;
     if (e.data[0] === "start") {
       started = true;
-      [, mod, myself, programArgs, env, memoryInfo, signalState] = e.data;
+      [, mod, myself, programArgs, env, memoryInfo, signalState, framebuffer] = e.data;
+      openFramebuffer(framebuffer);
 
       try {
         await start_wasm();
@@ -243,17 +248,24 @@ onmessage = async (e) => {
       }
     } else if (e.data[0] === "start_thread") {
       started = true;
-      [, mod, myself, memory, threadStartArgs, env, memoryInfo, signalState] = e.data;
+      [, mod, myself, memory, threadStartArgs, env, memoryInfo, signalState, framebuffer] = e.data;
+      openFramebuffer(framebuffer);
       await start_wasm();
     } else if (e.data[0] === "start_fork") {
       started = true;
       let parentMemory, arg;
-      [, mod, myself, programArgs, env, memoryInfo, signalState, parentMemory, arg] = e.data;
+      [, mod, myself, programArgs, env, memoryInfo, signalState, framebuffer, parentMemory, arg] = e.data;
+      openFramebuffer(framebuffer);
       forkState = { memory: parentMemory, arg };
       await start_wasm();
     }
   }
 };
+
+function openFramebuffer(buffer: SharedArrayBuffer | undefined) {
+  if (buffer !== undefined)
+    framebufferMapping = new FramebufferMapping(buffer, signalState);
+}
 
 // TODO: add class for msg sent to kernel
 function sendToKernel(msg: any, transfer: Transferable[] = []) {
@@ -302,6 +314,13 @@ function stopIfTerminated() {
 
 function waitForKernel(lock: Int32Array) {
   stopIfTerminated();
+  if (framebufferMapping?.isMapped) {
+    // The last changes have to be visible even if the program waits for a long
+    // time, but a copy for each syscall would be too slow
+    const { remainingTime } = framebufferMapping;
+    if (remainingTime <= 0 || Atomics.wait(lock, 0, -1, remainingTime) === "timed-out")
+      framebufferMapping.copy(memory.buffer);
+  }
   Atomics.wait(lock, 0, -1);
   stopIfTerminated();
 }
@@ -309,6 +328,7 @@ function waitForKernel(lock: Int32Array) {
 function doExit(exitCode: number) {
   if (isTerminated) return;
   if (isDebug()) workerConsoleLog("calling close()");
+  framebufferMapping?.copy(memory.buffer);
   sendToKernel(["proc_exit", exitCode]);
   // eslint-disable-next-line no-restricted-globals
   self.close();
@@ -1440,6 +1460,20 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           outputSize: 0,
         };
       }
+      case "framebuffer_map":
+      case "framebuffer_unmap":
+      case "framebuffer_copy": {
+        let exitStatus = constants.WASI_ESUCCESS;
+        if (framebufferMapping === undefined) exitStatus = constants.WASI_ENODEV;
+        else if (command === "framebuffer_map") {
+          const { address, length } = JSON.parse(json);
+          exitStatus = framebufferMapping.map(memory.buffer, address >>> 0, length);
+        } else if (command === "framebuffer_unmap")
+          framebufferMapping.unmap(memory.buffer);
+        else framebufferMapping.copy(memory.buffer);
+
+        return { exitStatus, outputSize: 0 };
+      }
       case "fork": {
         // `fork` needs: int pid
         if (outputBuffer.byteLength < 4) {
@@ -1987,6 +2021,8 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
       if (Atomics.load(signalState, constants.SIGNAL_STATE_PENDING) !== 0)
         return constants.WASI_EINTR;
     }
+    if (framebufferMapping?.isMapped && framebufferMapping.remainingTime <= 0)
+      framebufferMapping.copy(memory.buffer);
 
     // It has to be fast, so there is no debug message
     return constants.WASI_ESUCCESS;
@@ -2611,6 +2647,7 @@ async function importWasmModule(
         new Uint8Array(memory.buffer).set(new Uint8Array(parentMemory));
       }
 
+      framebufferMapping?.inherit(memory.buffer);
       // @ts-ignore
       instance.exports["wasi_fork_start"](myself, arg);
       doExit(0);
