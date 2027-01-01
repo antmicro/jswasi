@@ -28,12 +28,18 @@ beforeEach(async () => {
   (globalThis as any).requestAnimationFrame = (callback: () => void) => {
     refresh = callback;
   };
+  (globalThis as any).OffscreenCanvas = class {
+    getContext = () => canvas.getContext();
+  };
   putImageData = jest.fn();
   canvas = {
     width: WIDTH,
     height: HEIGHT,
     getContext: () => ({
-      createImageData: () => ({ data: new Uint8ClampedArray(SIZE) }),
+      createImageData: (width: number, height: number) => ({
+        data: new Uint8ClampedArray(width * height * 4),
+      }),
+      fillRect: () => {},
       putImageData,
     }),
   };
@@ -91,6 +97,50 @@ describe("Test framebuffer device", () => {
       expect([fixed[5], fixed[11]]).toEqual([SIZE, WIDTH * 4]);
       expect(await desc.ioctl(2, new Uint8Array(4))).toBe(constants.WASI_ENOBUFS);
     });
+
+    describe("With another mode", () => {
+      const info = new Uint32Array(40);
+      const bytes = new Uint8Array(info.buffer);
+      const setMode = (width: number, height: number, lines: number, bits: number) => {
+        info.fill(0);
+        info.set([width, height, width, lines, 0, 0, bits]);
+        return desc.ioctl(1, bytes);
+      };
+
+      test("Mode should be the closest one", async () => {
+        expect(await setMode(5, 2, 100, 15)).toBe(0);
+        // Lines are aligned to 4 bytes: 12 bytes of 256
+        expect([...info.slice(0, 7)]).toEqual([5, 2, 5, 21, 0, 0, 16]);
+        expect(await setMode(WIDTH + 1, 2, 2, 8)).toBe(constants.WASI_EINVAL);
+      });
+
+      test("Second page should be shown", async () => {
+        await setMode(WIDTH, HEIGHT, HEIGHT * 2, 32);
+        await desc.pwrite(Uint32Array.of(0x112233).buffer, BigInt(SIZE));
+        info[5] = HEIGHT;
+        expect(await desc.ioctl(6, bytes)).toBe(0);
+        refresh();
+        expect([...putImageData.mock.calls.at(-1)[0].data.slice(0, 3)]).toEqual([
+          0x11, 0x22, 0x33,
+        ]);
+        info[5]++;
+        expect(await desc.ioctl(6, bytes)).toBe(constants.WASI_EINVAL);
+      });
+
+      test("Color map should change the picture", async () => {
+        const map = new Uint8Array(14);
+        new Uint32Array(map.buffer, 0, 2).set([7, 1]);
+        map.set([0, 1, 0, 2, 0, 3], 8);
+        expect(await desc.ioctl(5, map)).toBe(constants.WASI_EINVAL);
+        await setMode(WIDTH, HEIGHT, HEIGHT, 8);
+        expect(await desc.ioctl(5, map)).toBe(0);
+        await desc.write(Uint8Array.of(7).buffer);
+        refresh();
+        expect([...putImageData.mock.calls.at(-1)[0].data.slice(0, 4)]).toEqual([
+          1, 2, 3, 255,
+        ]);
+      });
+    });
   });
 });
 
@@ -114,7 +164,7 @@ describe("Test framebuffer mapping", () => {
   test("Wrong mappings should be rejected", () => {
     expect(first.map(memory.buffer, ADDRESS, SIZE)).toBe(constants.WASI_EBUSY);
     first.unmap(memory.buffer);
-    expect(first.map(memory.buffer, ADDRESS, SIZE + 1)).toBe(constants.WASI_EINVAL);
+    expect(first.map(memory.buffer, ADDRESS, SIZE * 2 + 1)).toBe(constants.WASI_EINVAL);
   });
 
   test("Only changes of a process should be copied", () => {
@@ -126,6 +176,10 @@ describe("Test framebuffer mapping", () => {
     first.copy(memory.buffer);
     other.copy(otherMemory.buffer);
     expect(pixels()).toEqual([1, 2, 0, 0]);
+    // Both programs see the picture
+    first.copy(memory.buffer);
+    for (const words of [memory, otherMemory])
+      expect([...words.slice(ADDRESS / 4, ADDRESS / 4 + 2)]).toEqual([1, 2]);
   });
 
   test("Forked process should not restore the old picture", () => {

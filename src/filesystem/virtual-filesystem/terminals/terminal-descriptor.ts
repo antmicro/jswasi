@@ -8,6 +8,10 @@ import ProcessManager from "../../../process-manager.js";
 // @ts-ignore
 import * as vfs from "../../../third_party/vfs.js";
 
+// Types of ioctl requests for the Linux console
+export const KEYBOARD_REQUEST = 0x4b;
+export const VT_REQUEST = 0x56;
+
 // Reads and settings are the same for all terminals
 export abstract class TerminalDescriptor extends AbstractVirtualDeviceDescriptor {
   constructor(
@@ -61,8 +65,12 @@ export abstract class TerminalDescriptor extends AbstractVirtualDeviceDescriptor
   override async ioctl(
     request: number,
     buf: Uint8Array,
-    workerId?: number
+    workerId?: number,
+    type?: number
   ): Promise<number> {
+    // Requests for the Linux console have the same numbers as others
+    if (type === KEYBOARD_REQUEST || type === VT_REQUEST) return constants.WASI_ENOTTY;
+
     let err = constants.WASI_ENOBUFS;
 
     switch (request) {

@@ -20,7 +20,7 @@ import * as constants from "../../../constants.js";
 import { initFilesystem } from "../../top-level-fs.js";
 import ProcessManager from "../../../process-manager.js";
 
-const DEFAULT_HTERM_TERMIOS: termios.Termios = {
+export const DEFAULT_HTERM_TERMIOS: termios.Termios = {
   iFlag: termios.ICRNL | termios.IXON | termios.IXOFF,
   oFlag: termios.OPOST | termios.ONLCR,
   cFlag: termios.CS8 | termios.CREAD,

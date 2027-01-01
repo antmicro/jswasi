@@ -1491,7 +1491,7 @@ async function handleSyscall(
       break;
     }
     case "ioctl": {
-      const { sharedBuffer, fd, command } = data as IoctlArgs;
+      const { sharedBuffer, fd, command, type } = data as IoctlArgs;
 
       const lck = new Int32Array(sharedBuffer, 0, 1);
       const argBuffer = new Uint8Array(sharedBuffer, 4);
@@ -1505,7 +1505,7 @@ async function handleSyscall(
         break;
       }
 
-      const err = await desc.ioctl(command, argBuffer, processId);
+      const err = await desc.ioctl(command, argBuffer, processId, type);
 
       Atomics.store(lck, 0, err);
       Atomics.notify(lck, 0);

@@ -12,6 +12,8 @@ const enum request {
   FBIOGET_VSCREENINFO = 0x00,
   FBIOPUT_VSCREENINFO = 0x01,
   FBIOGET_FSCREENINFO = 0x02,
+  FBIOGETCMAP = 0x04,
+  FBIOPUTCMAP = 0x05,
   FBIOPAN_DISPLAY = 0x06,
   FBIOBLANK = 0x11,
   FBIO_WAITFORVSYNC = 0x20,
@@ -21,41 +23,119 @@ const VAR_SCREENINFO_SIZE = 160;
 // In 32-bit programs
 const FIX_SCREENINFO_SIZE = 68;
 const FB_VISUAL_TRUECOLOR = 2;
-const BYTES_PER_PIXEL = 4;
+const FB_VISUAL_PSEUDOCOLOR = 3;
+const FB_ACTIVATE_MASK = 15;
+const FB_ACTIVATE_NOW = 0;
+// Indexes in fb_var_screeninfo
+const enum field {
+  XRES = 0,
+  YRES = 1,
+  XRES_VIRTUAL = 2,
+  YRES_VIRTUAL = 3,
+  XOFFSET = 4,
+  YOFFSET = 5,
+  BITS_PER_PIXEL = 6,
+  RED = 8,
+  ACTIVATE = 21,
+  HEIGHT = 22,
+}
+// Offset, length and order of bits for red, green and blue
+const FORMATS: Record<number, number[]> = {
+  8: [0, 8, 0, 0, 8, 0, 0, 8, 0],
+  16: [11, 5, 0, 5, 6, 0, 0, 5, 0],
+  32: [16, 8, 0, 8, 8, 0, 0, 8, 0],
+};
+const COLORS = 256;
+// Header of the color map: first color and number of colors. Libraries put the
+// colors after it, red, green and blue of 16 bits, because the structure in
+// Linux has pointers.
+const COLOR_MAP_HEADER_SIZE = 8;
+const COLOR_SIZE = 6;
+// The largest mode has the size of the canvas and two pages
+const PAGES = 2;
 // The browser does not refresh hidden pages, but programs should continue
 const MAX_REFRESH_INTERVAL = 100;
 
 type Canvas = HTMLCanvasElement | OffscreenCanvas;
+type Context = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 
-// Pixels are in the XRGB8888 format in memory that all processes share: they can
-// copy their images to it without a syscall, see framebuffer-mapping.ts
+type Mode = {
+  width: number;
+  height: number;
+  // Programs can draw in the invisible part and show it with FBIOPAN_DISPLAY
+  virtualHeight: number;
+  bitsPerPixel: number;
+};
+
+// Pixels are in memory that all processes share: they can copy their images to it
+// without a syscall, see framebuffer-mapping.ts
 export class Framebuffer {
-  public readonly width: number;
-  public readonly height: number;
   public readonly buffer: SharedArrayBuffer;
-  public readonly bytes: Uint8Array;
-
   private readonly header: Int32Array;
-  private readonly pixels: Uint32Array;
-  private readonly image: ImageData;
-  private readonly target: Uint32Array;
-  private readonly context: CanvasRenderingContext2D;
+  private readonly memory: Uint8Array;
+  private readonly context: Context;
+
+  private mode: Mode;
+  private firstLine: number = 0;
+  // In the RGBA format
+  private readonly colors = new Uint32Array(COLORS);
+
+  private image: ImageData;
+  // Used to change the size of the picture, undefined if it is not necessary
+  private scaler: Context | undefined = undefined;
   private refreshWaiters: (() => void)[] = [];
   private isBlank: boolean = false;
   private drawnChanges: number | undefined = undefined;
 
-  constructor(canvas: Canvas) {
-    this.width = canvas.width;
-    this.height = canvas.height;
-    const size = this.width * this.height * BYTES_PER_PIXEL;
-    this.buffer = new SharedArrayBuffer(constants.FRAMEBUFFER_HEADER_SIZE + size);
+  constructor(public readonly canvas: Canvas) {
+    const { width, height } = canvas;
+    this.buffer = new SharedArrayBuffer(
+      constants.FRAMEBUFFER_HEADER_SIZE + width * height * 4 * PAGES
+    );
     this.header = new Int32Array(this.buffer, 0, 1);
-    this.bytes = new Uint8Array(this.buffer, constants.FRAMEBUFFER_HEADER_SIZE);
-    this.pixels = new Uint32Array(this.buffer, constants.FRAMEBUFFER_HEADER_SIZE);
+    this.memory = new Uint8Array(this.buffer, constants.FRAMEBUFFER_HEADER_SIZE);
+    this.context = canvas.getContext("2d") as Context;
+    this.colors.forEach((_, i) => (this.colors[i] = 0xff000000 | (i * 0x010101)));
+    this.setMode({ width, height, virtualHeight: height, bitsPerPixel: 32 });
+  }
 
-    this.context = canvas.getContext("2d") as CanvasRenderingContext2D;
-    this.image = this.context.createImageData(this.width, this.height);
-    this.target = new Uint32Array(this.image.data.buffer);
+  private lineLength({ width, bitsPerPixel } = this.mode): number {
+    return Math.ceil((width * bitsPerPixel) / 32) * 4;
+  }
+
+  // The part of the memory that the mode uses
+  get bytes(): Uint8Array {
+    return this.memory.subarray(0, this.lineLength() * this.mode.virtualHeight);
+  }
+
+  private setMode(mode: Mode) {
+    const { width, height } = mode;
+    this.mode = mode;
+    this.firstLine = 0;
+    this.memory.fill(0);
+    this.image = this.context.createImageData(width, height);
+
+    this.scaler = undefined;
+    if (width !== this.canvas.width || height !== this.canvas.height) {
+      this.scaler = new OffscreenCanvas(width, height).getContext("2d");
+      this.context.imageSmoothingEnabled = false;
+      this.context.fillRect(0, 0, this.canvas.width, this.canvas.height);
+    }
+    this.changed();
+  }
+
+  // The pixel at a position in the canvas, both coordinates are between 0 and 1
+  pixelAt(x: number, y: number): { x: number; y: number } {
+    const { canvas } = this;
+    const { width, height } = this.mode;
+    const scale = Math.min(canvas.width / width, canvas.height / height);
+    const pixel = (position: number, canvasSize: number, size: number) => {
+      const start = (canvasSize - size * scale) / 2;
+      // Positions are not exact
+      const index = Math.floor((position * canvasSize - start) / scale + 1e-6);
+      return Math.min(Math.max(index, 0), size - 1);
+    };
+    return { x: pixel(x, canvas.width, width), y: pixel(y, canvas.height, height) };
   }
 
   // Has to be called for each refresh of the screen
@@ -69,23 +149,70 @@ export class Framebuffer {
   }
 
   private draw() {
-    const { pixels, target } = this;
-    if (this.isBlank) target.fill(0xff000000);
-    else
+    this.convert(new Uint32Array(this.image.data.buffer));
+    if (this.scaler === undefined) {
+      this.context.putImageData(this.image, 0, 0);
+      return;
+    }
+
+    this.scaler.putImageData(this.image, 0, 0);
+    const { width, height } = this.mode;
+    const scale = Math.min(this.canvas.width / width, this.canvas.height / height);
+    this.context.drawImage(
+      this.scaler.canvas,
+      Math.floor((this.canvas.width - width * scale) / 2),
+      Math.floor((this.canvas.height - height * scale) / 2),
+      Math.floor(width * scale),
+      Math.floor(height * scale)
+    );
+  }
+
+  // The canvas needs pixels in the RGBA format
+  private convert(target: Uint32Array) {
+    if (this.isBlank) {
+      target.fill(0xff000000);
+      return;
+    }
+
+    const { width, height, bitsPerPixel } = this.mode;
+    const lineLength = this.lineLength();
+    const start = constants.FRAMEBUFFER_HEADER_SIZE + this.firstLine * lineLength;
+    if (bitsPerPixel === 32) {
+      const pixels = new Uint32Array(this.buffer, start, width * height);
       for (let i = 0; i < pixels.length; i++) {
         const color = pixels[i];
-        // The canvas needs RGBA
         target[i] =
           0xff000000 |
           ((color & 0xff) << 16) |
           (color & 0xff00) |
           ((color >>> 16) & 0xff);
       }
-    this.context.putImageData(this.image, 0, 0);
+      return;
+    }
+
+    const { colors } = this;
+    for (let y = 0, i = 0; y < height; y++) {
+      const line = start + y * lineLength;
+      if (bitsPerPixel === 8) {
+        const pixels = new Uint8Array(this.buffer, line, width);
+        for (let x = 0; x < width; x++) target[i++] = colors[pixels[x]];
+      } else {
+        const pixels = new Uint16Array(this.buffer, line, width);
+        for (let x = 0; x < width; x++) {
+          const color = pixels[x];
+          const [red, green, blue] = [color >> 11, (color >> 5) & 63, color & 31];
+          target[i++] =
+            0xff000000 |
+            (((blue << 3) | (blue >> 2)) << 16) |
+            (((green << 2) | (green >> 4)) << 8) |
+            ((red << 3) | (red >> 2));
+        }
+      }
+    }
   }
 
   write(data: Uint8Array, offset: number) {
-    this.bytes.set(data, offset);
+    this.memory.set(data, offset);
     this.changed();
   }
 
@@ -109,20 +236,59 @@ export class Framebuffer {
   }
 
   // struct fb_var_screeninfo
-  variableInfo(): Uint32Array {
+  variableInfo(mode: Mode = this.mode, firstLine: number = this.firstLine): Uint32Array {
     const info = new Uint32Array(VAR_SCREENINFO_SIZE / 4);
-    info.set([
-      this.width, this.height, // visible
-      this.width, this.height, // virtual
-      0, 0, // offset
-      BYTES_PER_PIXEL * 8, 0, // bits per pixel, grayscale
-      16, 8, 0, // red: offset, length, order of bits
-      8, 8, 0, // green
-      0, 8, 0, // blue
-    ]);
+    info[field.XRES] = info[field.XRES_VIRTUAL] = mode.width;
+    info[field.YRES] = mode.height;
+    info[field.YRES_VIRTUAL] = mode.virtualHeight;
+    info[field.YOFFSET] = firstLine;
+    info[field.BITS_PER_PIXEL] = mode.bitsPerPixel;
+    info.set(FORMATS[mode.bitsPerPixel], field.RED);
     // The size in millimeters is not known
-    info.set([0xffffffff, 0xffffffff], 22);
+    info.set([0xffffffff, 0xffffffff], field.HEIGHT);
     return info;
+  }
+
+  // Change the mode to the closest one, or only find it if the program asks for
+  // that. `info` gets the result.
+  setVariableInfo(info: Uint32Array): number {
+    const width = info[field.XRES];
+    const height = info[field.YRES];
+    const bitsPerPixel = [8, 16].find((bits) => info[field.BITS_PER_PIXEL] <= bits) ?? 32;
+    if (
+      width === 0 ||
+      height === 0 ||
+      width > this.canvas.width ||
+      height > this.canvas.height
+    )
+      return constants.WASI_EINVAL;
+
+    const lines = Math.floor(
+      this.memory.byteLength /
+        this.lineLength({ width, height, virtualHeight: height, bitsPerPixel })
+    );
+    const virtualHeight = Math.min(Math.max(info[field.YRES_VIRTUAL], height), lines);
+    const mode = { width, height, virtualHeight, bitsPerPixel };
+    const line = Math.min(info[field.YOFFSET], virtualHeight - height);
+
+    if ((info[field.ACTIVATE] & FB_ACTIVATE_MASK) === FB_ACTIVATE_NOW) {
+      // Do not remove the picture if nothing changes
+      if (JSON.stringify(mode) !== JSON.stringify(this.mode))
+        this.setMode(mode);
+      this.pan(line);
+    }
+    info.set(this.variableInfo(mode, line));
+    return constants.WASI_ESUCCESS;
+  }
+
+  pan(firstLine: number): number {
+    if (firstLine + this.mode.height > this.mode.virtualHeight)
+      return constants.WASI_EINVAL;
+    if (firstLine !== this.firstLine) {
+      this.firstLine = firstLine;
+      this.changed();
+    }
+    return constants.WASI_ESUCCESS;
   }
 
   // struct fb_fix_screeninfo
@@ -131,9 +297,37 @@ export class Framebuffer {
     const view = new DataView(info.buffer);
     info.set(new TextEncoder().encode("jswasi"));
     view.setUint32(20, this.bytes.byteLength, true);
-    view.setUint32(32, FB_VISUAL_TRUECOLOR, true);
-    view.setUint32(44, this.width * BYTES_PER_PIXEL, true);
+    view.setUint32(
+      32,
+      this.mode.bitsPerPixel === 8 ? FB_VISUAL_PSEUDOCOLOR : FB_VISUAL_TRUECOLOR,
+      true
+    );
+    view.setUint16(38, 1, true); // ypanstep
+    view.setUint32(44, this.lineLength(), true);
     return info;
+  }
+
+  // The mode with 8 bits per pixel has a color map
+  transferColors(data: Uint8Array, isWrite: boolean): number {
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    if (data.byteLength < COLOR_MAP_HEADER_SIZE) return constants.WASI_ENOBUFS;
+    const first = view.getUint32(0, true);
+    const count = view.getUint32(4, true);
+    if (data.byteLength < COLOR_MAP_HEADER_SIZE + count * COLOR_SIZE)
+      return constants.WASI_ENOBUFS;
+    if (this.mode.bitsPerPixel !== 8 || first + count > COLORS)
+      return constants.WASI_EINVAL;
+
+    const colors = new Uint8Array(this.colors.buffer);
+    for (let i = 0; i < count; i++)
+      for (let channel = 0; channel < 3; channel++) {
+        const position = COLOR_MAP_HEADER_SIZE + i * COLOR_SIZE + channel * 2;
+        const index = (first + i) * 4 + channel;
+        if (isWrite) colors[index] = view.getUint16(position, true) >> 8;
+        else view.setUint16(position, colors[index] * 0x101, true);
+      }
+    if (isWrite) this.changed();
+    return constants.WASI_ESUCCESS;
   }
 }
 
@@ -276,21 +470,27 @@ class FramebufferDescriptor extends AbstractVirtualDeviceDescriptor {
     };
 
     switch (command) {
-      // The mode is fixed. As in Linux, programs get the mode that is used
-      // instead of the one that they asked for.
       case request.FBIOGET_VSCREENINFO:
-      case request.FBIOPUT_VSCREENINFO:
         return set(new Uint8Array(this.framebuffer.variableInfo().buffer));
-      case request.FBIOGET_FSCREENINFO:
-        return set(this.framebuffer.fixedInfo());
+      case request.FBIOPUT_VSCREENINFO:
       case request.FBIOPAN_DISPLAY: {
         if (argBuffer.byteLength < VAR_SCREENINFO_SIZE) return constants.WASI_ENOBUFS;
-        const info = new Uint32Array(argBuffer.slice(0, VAR_SCREENINFO_SIZE).buffer);
-        // There is no memory outside of the screen
-        return info[4] === 0 && info[5] === 0
-          ? constants.WASI_ESUCCESS
-          : constants.WASI_EINVAL;
+        const info = new Uint32Array(VAR_SCREENINFO_SIZE / 4);
+        new Uint8Array(info.buffer).set(argBuffer.subarray(0, VAR_SCREENINFO_SIZE));
+        if (command === request.FBIOPAN_DISPLAY)
+          return this.framebuffer.pan(info[field.YOFFSET]);
+
+        const err = this.framebuffer.setVariableInfo(info);
+        return err || set(new Uint8Array(info.buffer));
       }
+      case request.FBIOGET_FSCREENINFO:
+        return set(this.framebuffer.fixedInfo());
+      case request.FBIOGETCMAP:
+      case request.FBIOPUTCMAP:
+        return this.framebuffer.transferColors(
+          argBuffer,
+          command === request.FBIOPUTCMAP
+        );
       case request.FBIOBLANK:
         this.framebuffer.setBlank(argBuffer[0] !== 0);
         return constants.WASI_ESUCCESS;

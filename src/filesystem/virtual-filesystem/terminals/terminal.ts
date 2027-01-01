@@ -242,6 +242,18 @@ export class TerminalBuffer {
     }
   }
 
+  pushBytes(data: Uint8Array) {
+    while (data.length > 0) {
+      if (this.end >= this.bufSize || this.buffers.length === 0)
+        this.getNewBuffer();
+
+      const part = data.subarray(0, this.bufSize - this.end);
+      new Uint8Array(this.buffers[this.buffers.length - 1], this.end).set(part);
+      this.end += part.length;
+      data = data.subarray(part.length);
+    }
+  }
+
   pop(buf: Uint8Array, len: number): number {
     let writtenBytes = 0;
 
@@ -361,6 +373,13 @@ export abstract class AbstractTermiosTerminal implements Terminal {
       this.driverBuffer.slice(0, this.driverBufferCursor - __toRemove) +
       this.driverBuffer.slice(this.driverBufferCursor);
     this.driverBufferCursor -= __toRemove;
+  }
+
+  // Give data to programs as it is
+  protected pushBytes(processManager: ProcessManager, data: Uint8Array): void {
+    this.userBuffer.pushBytes(data);
+    this.resolveUserReadRequests(processManager);
+    this.notifySubs();
   }
 
   // called after a program changes `termios`
@@ -684,6 +703,10 @@ export abstract class AbstractTermiosTerminal implements Terminal {
       this.resolveUserReadRequests(processManager);
     }
 
+    this.notifySubs();
+  }
+
+  private notifySubs(): void {
     if (this.userBuffer.length() !== 0) {
       for (const sub of this.subs) {
         sub.resolve({

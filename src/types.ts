@@ -287,6 +287,8 @@ export type IoctlArgs = {
   sharedBuffer: SharedArrayBuffer;
   fd: number;
   command: number;
+  // Bits 8-15 of the request, they tell which kind of device it is for
+  type: number;
 };
 
 export type FdRenumberArgs = {

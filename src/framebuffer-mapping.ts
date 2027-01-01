@@ -11,9 +11,8 @@ const REFRESH_INTERVAL = 16;
 export class FramebufferMapping {
   private readonly header: Int32Array;
   private readonly target: Uint32Array;
-  // Contents of the mapping when it was copied the last time. Only changes are
-  // copied, so several processes can draw in different parts of the screen, and
-  // the screen is not drawn again if there are none.
+  // Contents of the mapping when it was copied the last time. It shows who changed
+  // a pixel, so several processes can draw and see each other's pictures.
   private copied: Uint32Array | undefined = undefined;
 
   constructor(buffer: SharedArrayBuffer, private state: Int32Array) {
@@ -83,10 +82,15 @@ export class FramebufferMapping {
     let isChanged = false;
     for (let i = 0; i < words; i++) {
       const pixel = source[i];
-      if (pixel === copied[i]) continue;
-      copied[i] = pixel;
-      target[i] = pixel;
-      isChanged = true;
+      const old = copied[i];
+      if (pixel !== old) {
+        copied[i] = pixel;
+        target[i] = pixel;
+        isChanged = true;
+      } else if (target[i] !== old) {
+        // Another program or the kernel changed it
+        source[i] = copied[i] = target[i];
+      }
     }
     if (isChanged) this.changed();
   }

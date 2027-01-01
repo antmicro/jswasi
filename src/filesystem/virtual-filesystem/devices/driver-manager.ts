@@ -5,6 +5,7 @@ import { HtermDeviceDriver } from "../terminals/hterm-terminal.js";
 import { PtyDriver } from "../terminals/pty.js";
 import { WgetDeviceDriver } from "./wget-device.js";
 import { FramebufferDeviceDriver } from "./framebuffer.js";
+import { InputDeviceDriver } from "./input.js";
 import { WebsocketDeviceDriver } from "./websocket-device.js";
 import { Descriptor, Fdflags, Rights } from "../../filesystem.js";
 import ProcessManager from "../../../process-manager.js";
@@ -22,6 +23,8 @@ export const enum major {
   MAJ_TTY = 4,
   MAJ_PTY = 5,
   MAJ_FRAMEBUFFER = 6,
+  // Keyboard, mouse and the console
+  MAJ_INPUT = 7,
 }
 
 export class DriverManager {
@@ -66,12 +69,22 @@ export class DriverManager {
     if (err !== constants.WASI_ESUCCESS)
       return err;
 
+    const __inputDriver = new InputDeviceDriver();
+    err = await __inputDriver.initDriver({
+      processManager,
+      devfs,
+      framebufferDriver: __framebufferDriver,
+    });
+    if (err !== constants.WASI_ESUCCESS)
+      return err;
+
     this.drivers[major.MAJ_MEMORY] = __memDriver;
     this.drivers[major.MAJ_HTERM] = __htermDriver;
     this.drivers[major.MAJ_WGET] = __wgetDriver;
     this.drivers[major.MAJ_WEBSOCKET] = __websocketDriver;
     this.drivers[major.MAJ_PTY] = __ptyDriver;
     this.drivers[major.MAJ_FRAMEBUFFER] = __framebufferDriver;
+    this.drivers[major.MAJ_INPUT] = __inputDriver;
 
     return constants.WASI_ESUCCESS;
   }

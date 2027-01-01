@@ -262,7 +262,12 @@ export interface Descriptor {
    */
   interrupt(workerId: number): void;
 
-  ioctl(request: number, buf?: Uint8Array, workerId?: number): Promise<number>;
+  ioctl(
+    request: number,
+    buf?: Uint8Array,
+    workerId?: number,
+    type?: number
+  ): Promise<number>;
 
   /*
    * Add poll subscription

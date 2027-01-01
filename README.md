@@ -57,10 +57,13 @@ As for the embed mode, the `dist/jswasi.js` module exposes a `Jswasi` object tha
 
   The second parameter is the type of the device:
   - `1`: a terminal, `{ terminal }` with an hterm object
-  - `6`: a framebuffer, `{ canvas }` with a canvas whose size is the resolution. Programs can use it as `/dev/fb0`, like in Linux: 32 bits per pixel, `write`, `mmap` and `ioctl`. The device does not exist if there is no canvas.
+  - `6`: a framebuffer, `{ canvas }` with a canvas whose size is the highest resolution. Programs can use it as `/dev/fb0`, like in Linux: `write`, `mmap` and `ioctl`, modes with 8, 16 and 32 bits per pixel, and two pages. The device does not exist if there is no canvas.
+  - `7`: a keyboard and a mouse, `{ element }` with an element of the page that gets their events. The keyboard works when the element has the focus. Programs can use them like in Linux: `/dev/input/event0` (keyboard), `/dev/input/event1` (mouse), `/dev/input/mice`, and the console `/dev/tty0` and `/dev/tty1`, also with raw keyboard modes. The console does not show text. To give movements without limits to a program, for instance to a game, call `requestPointerLock` of the element.
 
   ```js
-  await jswasi.attachDevice({ canvas: document.querySelector("canvas") }, 6);
+  const canvas = document.querySelector("canvas");
+  await jswasi.attachDevice({ canvas }, 6);
+  await jswasi.attachDevice({ element: canvas }, 7);
   ```
 
 In the minified mode, the `Jswasi` object is defined as a `window` object property instead.

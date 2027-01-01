@@ -1598,7 +1598,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           fd: number;
           cmd: number;
         } = JSON.parse(json);
-        const { size, rw, func } = utils.decodeIoctlRequest(BigInt(cmd));
+        const { size, rw, func, driver } = utils.decodeIoctlRequest(BigInt(cmd));
 
         // lock + arg buffer size used + arg buffer
         const sharedBuffer = new SharedArrayBuffer(4 + size);
@@ -1613,7 +1613,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
 
         sendToKernel([
           "ioctl",
-          { sharedBuffer, fd, command: func } as IoctlArgs,
+          { sharedBuffer, fd, command: func, type: driver } as IoctlArgs,
         ]);
 
         waitForKernel(lck);

@@ -149,8 +149,14 @@ abstract class PtyDescriptor extends TerminalDescriptor {
     return (this.fdstat.fs_flags & constants.WASI_FDFLAG_NONBLOCK) !== 0;
   }
 
-  override async ioctl(request: number, buf: Uint8Array, workerId?: number): Promise<number> {
-    if (request !== ioctlRequests.TIOCSWINSZ) return super.ioctl(request, buf, workerId);
+  override async ioctl(
+    request: number,
+    buf: Uint8Array,
+    workerId?: number,
+    type?: number
+  ): Promise<number> {
+    if (request !== ioctlRequests.TIOCSWINSZ)
+      return super.ioctl(request, buf, workerId, type);
     if (buf.byteLength < 8) return constants.WASI_ENOBUFS;
 
     const [cellsHeight, cellsWidth, pxWidth, pxHeight] = new Uint16Array(
@@ -280,7 +286,12 @@ class PtyMasterDescriptor extends PtyDescriptor {
     return { userdata, error: WASI_ESUCCESS, eventType, nbytes };
   }
 
-  override async ioctl(request: number, buf: Uint8Array, workerId?: number): Promise<number> {
+  override async ioctl(
+    request: number,
+    buf: Uint8Array,
+    workerId?: number,
+    type?: number
+  ): Promise<number> {
     switch (request) {
       case ioctlRequests.TIOCGPTN & 0xff:
       case ioctlRequests.FIONREAD: {
@@ -296,7 +307,7 @@ class PtyMasterDescriptor extends PtyDescriptor {
       case ioctlRequests.TIOCSPTLCK & 0xff:
         return WASI_ESUCCESS;
       default:
-        return super.ioctl(request, buf, workerId);
+        return super.ioctl(request, buf, workerId, type);
     }
   }
 
