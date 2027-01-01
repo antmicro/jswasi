@@ -3,6 +3,7 @@ import { readLEB128 } from "./utils.js";
 
 export type ModuleMemoryInfo = {
   pages: number;
+  maximum: number | null;
   isShared: boolean;
 };
 
@@ -21,13 +22,13 @@ function parseLimits(
   const initial = initialData.value;
   offset += initialData.bytesRead;
 
-  let bytesRead = 0;
+  let bytesRead = 1 + initialData.bytesRead;
 
   let maximum = null;
   if ((flags & 1) === 1) {
     const maxData = readLEB128(bytes, offset);
     maximum = maxData.value;
-    bytesRead = maxData.bytesRead;
+    bytesRead += maxData.bytesRead;
   }
 
   return { flags, initial, maximum, bytesRead };
@@ -92,6 +93,7 @@ export function getWasmImportedMemoryInfo(
           const limits = parseLimits(bytes, impOffset);
           return {
             pages: limits.initial,
+            maximum: limits.maximum,
             isShared: (limits.flags & 2) === 2,
           };
         } else if (kind === 3) {

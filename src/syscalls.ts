@@ -72,6 +72,29 @@ declare global {
 // Only processes that catch signals can get EINTR from them
 const INTERRUPTIBLE_SYSCALLS = ["fd_read", "fd_write", "poll_oneoff", "waitpid"];
 
+// Syscalls that threads make for the whole process
+const PROCESS_SYSCALLS = [
+  "proc_exit",
+  "chdir",
+  "getcwd",
+  "getpid",
+  "set_env",
+  "set_echo",
+  "spawn",
+  "attach_sigint",
+  "event_source_fd",
+  "setpgid",
+  "fork",
+  "setsid",
+  "getpgid",
+  "signal_actions",
+  "take_signals",
+  "set_timer",
+  "waitpid",
+  "ioctl",
+  "socket",
+];
+
 export default async function syscallCallback(
   event: MessageEvent,
   processManager: ProcessManager
@@ -100,7 +123,12 @@ async function handleSyscall(
   event: MessageEvent,
   processManager: ProcessManager
 ): Promise<void> {
-  const [processId, action, data] = event.data;
+  const [threadId, action, data] = event.data;
+  // The process might have been terminated because of another thread
+  if (processManager.processInfos[threadId] === undefined) return;
+  const processId = PROCESS_SYSCALLS.includes(action)
+    ? processManager.processInfos[threadId].tgid
+    : threadId;
   const fullCommand = processManager.processInfos[processId].cmd;
   const processName = fullCommand.substr(fullCommand.lastIndexOf("/") + 1);
 
@@ -143,6 +171,10 @@ async function handleSyscall(
       }
 
       await processManager.terminateProcess(processId, data);
+      break;
+    }
+    case "thread_exit": {
+      processManager.terminateThread(processId);
       break;
     }
     case "chdir": {
@@ -410,6 +442,7 @@ async function handleSyscall(
           replaced.fds = new FdTable([]);
           // The memory of the process is not needed anymore
           replaced.stopWorker();
+          processManager.terminateThreads(replaced);
         }
         const id = await spawned;
         if (env["DEBUG"] === "1") {
@@ -1443,7 +1476,7 @@ async function handleSyscall(
       const result = new Int32Array(sharedBuffer, 4, 4);
 
       const { err, child } = await processManager.interruptible(
-        processId,
+        threadId,
         () => processManager.waitForChild(processId, pid, options),
         () => processManager.interruptWaits(processId)
       );

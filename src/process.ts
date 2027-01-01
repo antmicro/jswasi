@@ -243,12 +243,12 @@ onmessage = async (e) => {
       }
     } else if (e.data[0] === "start_thread") {
       started = true;
-      [, mod, myself, memory, threadStartArgs, env] = e.data;
+      [, mod, myself, memory, threadStartArgs, env, memoryInfo, signalState] = e.data;
       await start_wasm();
     } else if (e.data[0] === "start_fork") {
       started = true;
       let parentMemory, arg;
-      [, mod, myself, programArgs, env, signalState, parentMemory, arg] = e.data;
+      [, mod, myself, programArgs, env, memoryInfo, signalState, parentMemory, arg] = e.data;
       forkState = { memory: parentMemory, arg };
       await start_wasm();
     }
@@ -1450,7 +1450,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
         }
         // The child can not return from this function, because its stack is
         // empty. It starts in an exported function instead.
-        if (memoryInfo?.isShared || !instance?.exports["wasi_fork_start"]) {
+        if (!instance?.exports["wasi_fork_start"]) {
           return {
             exitStatus: constants.WASI_ENOTSUP,
             outputSize: 0,
@@ -1465,7 +1465,8 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
 
         if (isDebug()) workerConsoleLog(`fork(${arg})`);
 
-        const copy = memory.buffer.slice(0);
+        // The buffer of the copy is never shared
+        const copy = new Uint8Array(memory.buffer).slice().buffer;
         sendToKernel(
           ["fork", { sharedBuffer, memory: copy, arg } as ForkArgs],
           [copy]
@@ -2529,7 +2530,7 @@ function WASIThreads(): WASIThreadsCallbacks {
 async function startThread(module: WebAssembly.Module, moduleImports: WASIModuleImports) {
   moduleImports.env = { memory };
   if (isDebug()) workerConsoleLog(`WebAssembly.instantiate thread`);
-  const instance = await instantiate(module, moduleImports);
+  instance = await instantiate(module, moduleImports);
 
   // @ts-ignore
   instance.exports.wasi_thread_start(myself, threadStartArgs);
@@ -2568,9 +2569,11 @@ async function importWasmModule(
   if (threadStartArgs) {
     try {
       await startThread(module, moduleImports);
-      doExit(0);
+      sendToKernel(["thread_exit"]);
+      self.close();
     } catch (error) {
-      if (isDebug()) workerConsoleLog(`Error while starting thread: ${error}`)
+      // An error in one thread stops the process
+      if (isDebug()) workerConsoleLog(`Error in a thread: ${error}`)
       doExit(255);
     }
 
@@ -2580,10 +2583,15 @@ async function importWasmModule(
   if (memoryInfo?.isShared) {
     if (isDebug()) workerConsoleLog("Process will use shared memory");
     memory = new WebAssembly.Memory({
-      initial: memoryInfo.pages,
-      maximum: 65536,
+      initial: Math.max(
+        memoryInfo.pages,
+        (forkState?.memory.byteLength ?? 0) / constants.WASM_PAGE_SIZE,
+      ),
+      maximum: memoryInfo.maximum ?? 65536,
       shared: true,
     });
+    // The program checks in its memory if it has to initialize it
+    if (forkState) new Uint8Array(memory.buffer).set(new Uint8Array(forkState.memory));
     moduleImports.env = { memory };
   }
 
@@ -2597,9 +2605,11 @@ async function importWasmModule(
     if (forkState) {
       const { memory: parentMemory, arg } = forkState;
       forkState = undefined;
-      const missing = parentMemory.byteLength - memory.buffer.byteLength;
-      if (missing > 0) memory.grow(missing / constants.WASM_PAGE_SIZE);
-      new Uint8Array(memory.buffer).set(new Uint8Array(parentMemory));
+      if (!memoryInfo?.isShared) {
+        const missing = parentMemory.byteLength - memory.buffer.byteLength;
+        if (missing > 0) memory.grow(missing / constants.WASM_PAGE_SIZE);
+        new Uint8Array(memory.buffer).set(new Uint8Array(parentMemory));
+      }
 
       // @ts-ignore
       instance.exports["wasi_fork_start"](myself, arg);

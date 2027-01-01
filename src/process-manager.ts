@@ -234,7 +234,8 @@ export class ProcessInfo {
   public caughtSignals = 0;
   public ignoredSignals = 0;
   // Memory shared with the worker, it can check it without a syscall
-  public readonly signalState = new Int32Array(
+  // of the process. Threads use the one of their process.
+  public signalState = new Int32Array(
     new SharedArrayBuffer(4 * constants.SIGNAL_STATE_SIZE)
   );
   // Foreground child that replaced the process, see `exec` in the spawn syscall
@@ -244,6 +245,7 @@ export class ProcessInfo {
   public args: string[] = [];
   // Code of the program, it may be an interpreter of `cmd`
   public module: WebAssembly.Module | null = null;
+  public memoryInfo: ModuleMemoryInfo | null = null;
   // Time that the process spent outside of syscalls, in milliseconds
   public cpuTime = 0;
   // Beginning of the time that is not in cpuTime yet, null in a syscall
@@ -294,18 +296,21 @@ export class ProcessInfo {
     this.sid = id;
   }
 
-  // Wake the worker up first, see `stopIfTerminated` in process.ts. Threads do
-  // not have access to `signalState`.
+  // Wake the worker up first, see `stopIfTerminated` in process.ts. A thread that
+  // ends has nothing to wait for.
   stopWorker() {
     if (this.id === this.tgid) {
       Atomics.store(this.signalState, constants.PROCESS_STATE_TERMINATED, 1);
       Atomics.store(this.signalState, constants.SIGNAL_STATE_STOPPED, 0);
       Atomics.notify(this.signalState, constants.SIGNAL_STATE_STOPPED);
-      if (this.syscallBuffer !== undefined) {
-        const lock = new Int32Array(this.syscallBuffer, 0, 1);
-        Atomics.store(lock, 0, constants.WASI_EINTR);
-        Atomics.notify(lock, 0);
-      }
+    }
+    if (
+      this.syscallBuffer !== undefined &&
+      Atomics.load(this.signalState, constants.PROCESS_STATE_TERMINATED) !== 0
+    ) {
+      const lock = new Int32Array(this.syscallBuffer, 0, 1);
+      Atomics.store(lock, 0, constants.WASI_EINTR);
+      Atomics.notify(lock, 0);
     }
     this.worker.terminate();
   }
@@ -562,6 +567,7 @@ export default class ProcessManager {
     } else {
       this.processInfos[id].args = args;
       this.processInfos[id].module = program.module;
+      this.processInfos[id].memoryInfo = program.memoryInfo;
       this.processInfos[id].leaveSyscall();
       // TODO: pass module through SharedArrayBuffer to save on copying time (it seems to be a big bottleneck)
       this.processInfos[id].worker.postMessage([
@@ -606,13 +612,24 @@ export default class ProcessManager {
     child.ignoredSignals = parent.ignoredSignals;
     child.args = parent.args;
     child.module = parent.module;
+    child.memoryInfo = parent.memoryInfo;
     this.processInfos[id] = child;
     parent.children.push(id);
 
     worker.onmessage = (event) => this.syscallCallback(event, this);
     child.leaveSyscall();
     worker.postMessage(
-      ["start_fork", child.module, id, child.args, child.env, child.signalState, memory, arg],
+      [
+        "start_fork",
+        child.module,
+        id,
+        child.args,
+        child.env,
+        child.memoryInfo,
+        child.signalState,
+        memory,
+        arg,
+      ],
       [memory]
     );
 
@@ -624,14 +641,14 @@ export default class ProcessManager {
     processMemory: WebAssembly.Memory,
     startArgsPtr: number,
   ): Promise<number> {
-    const id = this.nextProcessId++;
-    const worker = this.takeWorker();
-
     const process = this.processInfos[processId];
 
     if (process === undefined) {
       return -constants.WASI_ENOENT;
     }
+
+    const id = this.nextProcessId++;
+    const worker = this.takeWorker();
 
     this.processInfos[id] = new ProcessInfo(
       id,
@@ -651,6 +668,7 @@ export default class ProcessManager {
 
     this.processInfos[id].pgid = process.pgid;
     this.processInfos[id].sid = process.sid;
+    this.processInfos[id].signalState = process.signalState;
 
     process["children"].push(id);
 
@@ -667,6 +685,8 @@ export default class ProcessManager {
       processMemory,
       startArgsPtr,
       process.env,
+      process.memoryInfo,
+      process.signalState,
     ]);
 
     return id;
@@ -686,6 +706,39 @@ export default class ProcessManager {
       return terminal.foregroundPid != null ? [terminal.foregroundPid] : [];
 
     return this.processesInGroup(terminal.foregroundGroup.pgid);
+  }
+
+  // The other threads continue. The main thread ends together with the process.
+  terminateThread(id: number) {
+    const thread = this.processInfos[id];
+    if (thread === undefined) return;
+    const process = this.processInfos[thread.tgid];
+
+    thread.stopWorker();
+    thread.enterSyscall();
+    if (process !== undefined) {
+      process.cpuTime += thread.cpuTime;
+      process.children = process.children.filter((child) => child !== id);
+    } else this.terminatedCpuTime += thread.cpuTime;
+    delete this.processInfos[id];
+  }
+
+  private threadsOf(process: ProcessInfo): ProcessInfo[] {
+    return process.children
+      .map((id) => this.processInfos[id])
+      .filter((child) => child !== undefined && child.tgid === process.id);
+  }
+
+  // Interrupt a thread that waits in the kernel, it can handle signals of the
+  // process
+  private interruptThread(process: ProcessInfo) {
+    [process, ...this.threadsOf(process)]
+      .find(({ interrupt }) => interrupt !== null)
+      ?.interrupt();
+  }
+
+  terminateThreads(process: ProcessInfo) {
+    this.threadsOf(process).forEach(({ id }) => this.terminateThread(id));
   }
 
   processesInGroup(pgid: number): number[] {
@@ -786,7 +839,7 @@ export default class ProcessManager {
 
       if ((process.caughtSignals & bit) !== 0) {
         process.pendingSignals |= bit;
-        process.interrupt?.();
+        this.interruptThread(process);
         return constants.WASI_ESUCCESS;
       }
 
@@ -856,8 +909,10 @@ export default class ProcessManager {
     Atomics.store(process.signalState, constants.SIGNAL_STATE_STOPPED, 1);
     // Withdraw the syscall that is in progress so that, for instance, a stopped
     // process does not take the input from the terminal
-    process.shouldRestart = true;
-    process.interrupt?.();
+    for (const thread of [process, ...this.threadsOf(process)]) {
+      thread.shouldRestart = true;
+      thread.interrupt?.();
+    }
     this.reportStateChange(process, constants.WASI_EXT_CHILD_STOPPED, signal);
   }
 
@@ -1167,6 +1222,10 @@ export default class ProcessManager {
     if (process === undefined) {
         return;
     }
+    if (process.id !== process.tgid) {
+      this.terminateThread(id);
+      return;
+    }
 
     // close/flush all opened files to make sure written contents are saved to persistent storage
     if (process.id === process.tgid)
@@ -1212,6 +1271,7 @@ export default class ProcessManager {
 
     clearTimeout(process.timer?.timeout);
     process.stopWorker();
+    this.terminateThreads(process);
     process.enterSyscall();
     this.terminatedCpuTime += process.cpuTime;
 
