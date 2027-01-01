@@ -180,12 +180,29 @@ describe("Test codes of keys", () => {
   });
 
   test("Text should depend on modifiers", () => {
-    const text = (name: string, ctrlKey = false, altKey = false, altGr = false) =>
-      keyText({ key: name, ctrlKey, altKey, getModifierState: () => altGr });
+    const text = (
+      name: string,
+      ctrlKey = false,
+      altKey = false,
+      isAltGr = false,
+      hasApplicationKeys = false
+    ) =>
+      keyText({
+        key: name,
+        ctrlKey,
+        altKey,
+        shiftKey: false,
+        isAltGr,
+        hasApplicationKeys,
+      });
     expect(text("ö")).toBe("ö");
     expect(text("c", true)).toBe("\x03");
     expect(text("x", false, true)).toBe("\x1bx");
     expect(text("@", true, true, true)).toBe("@");
     expect(text("Shift")).toBe("");
+    expect(text("ArrowUp")).toBe("\x1b[A");
+    expect(text("ArrowUp", false, false, false, true)).toBe("\x1bOA");
+    expect(text("ArrowUp", true)).toBe("\x1b[1;5A");
+    expect(text("Delete")).toBe("\x1b[3~");
   });
 });

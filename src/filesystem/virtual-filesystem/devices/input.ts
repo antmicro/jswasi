@@ -441,6 +441,10 @@ class MiceDescriptor extends InputDescriptor {
   }
 }
 
+// Ctrl-V has another meaning in terminals
+const isPasteShortcut = ({ code, ctrlKey, shiftKey, metaKey }: KeyboardEvent) =>
+  code === "KeyV" && ((ctrlKey && shiftKey) || metaKey);
+
 // Keyboard and mouse from the events of an element of the page
 export class InputDeviceDriver implements TerminalDriver {
   terminals: Record<number, Terminal> = {};
@@ -478,7 +482,12 @@ export class InputDeviceDriver implements TerminalDriver {
     if (this.element !== undefined) return constants.WASI_EBUSY;
     this.element = element;
 
-    this.console = new Console({ maj: major.MAJ_INPUT, min: CONSOLE_NUMBER });
+    this.console = new Console(
+      { maj: major.MAJ_INPUT, min: CONSOLE_NUMBER },
+      this.processManager,
+      () => this.framebufferDriver.framebuffer
+    );
+    this.framebufferDriver.onRefresh = () => this.console.refresh();
     this.terminals = { [minor.CONSOLE]: this.console, [CONSOLE_NUMBER]: this.console };
     this.keyboard = new EventDevice("jswasi keyboard", 1, {
       [type.EV_KEY]: Object.values(KEY_CODES),
@@ -511,6 +520,7 @@ export class InputDeviceDriver implements TerminalDriver {
     this.listeners.abort();
     this.element = undefined;
     this.terminals = {};
+    this.framebufferDriver.onRefresh = () => {};
     let err = constants.WASI_ESUCCESS;
     for (const path of Object.keys(this.nodes))
       err ||= await this.devfs.unlinkat(undefined, path, false);
@@ -564,6 +574,10 @@ export class InputDeviceDriver implements TerminalDriver {
 
     listen("keydown", (event) => this.handleKey(event, true));
     listen("keyup", (event) => this.handleKey(event, false));
+    listen("paste", (event) => {
+      event.preventDefault();
+      this.console.paste(event.clipboardData?.getData("text/plain") ?? "");
+    });
     listen("blur", () => this.releaseKeys());
 
     listen("pointerdown", (event) => {
@@ -583,7 +597,8 @@ export class InputDeviceDriver implements TerminalDriver {
   }
 
   private handleKey(event: KeyboardEvent, isPressed: boolean) {
-    if (event.isComposing) return;
+    // The browser makes a paste event from these keys
+    if (event.isComposing || isPasteShortcut(event)) return;
     event.preventDefault();
 
     const key = KEY_CODES[event.code];
@@ -599,7 +614,7 @@ export class InputDeviceDriver implements TerminalDriver {
       this.keyboard.send([{ type: type.EV_KEY, code: key, value }]);
     }
     if (this.keyboard.grabbedBy === undefined)
-      this.console.handleKey(this.processManager, key, isPressed, event);
+      this.console.handleKey(key, isPressed, event);
 
     // macOS does not tell when other keys are released together with this one
     if (!isPressed && (key === KEY_LEFTMETA || key === KEY_RIGHTMETA))
@@ -610,7 +625,7 @@ export class InputDeviceDriver implements TerminalDriver {
     for (const key of [...this.keyboard.pressed]) {
       this.keyboard.send([{ type: type.EV_KEY, code: key, value: keyState.RELEASED }]);
       if (this.keyboard.grabbedBy === undefined)
-        this.console.handleKey(this.processManager, key, false);
+        this.console.handleKey(key, false);
     }
   }
 

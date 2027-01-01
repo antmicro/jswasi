@@ -58,13 +58,15 @@ As for the embed mode, the `dist/jswasi.js` module exposes a `Jswasi` object tha
   The second parameter is the type of the device:
   - `1`: a terminal, `{ terminal }` with an hterm object
   - `6`: a framebuffer, `{ canvas }` with a canvas whose size is the highest resolution. Programs can use it as `/dev/fb0`, like in Linux: `write`, `mmap` and `ioctl`, modes with 8, 16 and 32 bits per pixel, and two pages. The device does not exist if there is no canvas.
-  - `7`: a keyboard and a mouse, `{ element }` with an element of the page that gets their events. The keyboard works when the element has the focus. Programs can use them like in Linux: `/dev/input/event0` (keyboard), `/dev/input/event1` (mouse), `/dev/input/mice`, and the console `/dev/tty0` and `/dev/tty1`, also with raw keyboard modes. The console does not show text. To give movements without limits to a program, for instance to a game, call `requestPointerLock` of the element.
+  - `7`: a keyboard and a mouse, `{ element }` with an element of the page that gets their events. The keyboard works when the element has the focus. Programs can use them like in Linux: `/dev/input/event0` (keyboard), `/dev/input/event1` (mouse), `/dev/input/mice`, and the console `/dev/tty0` and `/dev/tty1`, also with raw keyboard modes. To give movements without limits to a program, for instance to a game, call `requestPointerLock` of the element.
 
   ```js
   const canvas = document.querySelector("canvas");
   await jswasi.attachDevice({ canvas }, 6);
   await jswasi.attachDevice({ element: canvas }, 7);
   ```
+
+  With both devices, the console shows text on the canvas, so the page does not need hterm: set `console` in the configuration to `/dev/tty1`. It understands the escape sequences of xterm. Text can be pasted with Ctrl-Shift-V, but not copied. Programs can turn it off with `KDSETMODE`, like in Linux.
 
 In the minified mode, the `Jswasi` object is defined as a `window` object property instead.
 
@@ -75,7 +77,7 @@ The kernel supports a basic configuration that allows to configure the root file
 - `init`: the path of the init system
 - `initArgs`: a list of arguments to execute the init system
 - `initPid`: PID of the init system, 0 by default. Init systems made for Linux need 1.
-- `console`: a device to use as standard input, output and error of the init system, for instance `/dev/ttyH0`. By default, it has to open them on its own.
+- `console`: a device to use as standard input, output and error of the init system, for instance `/dev/ttyH0`, or `/dev/tty1` for text on a canvas. By default, it has to open them on its own.
 - `quiet`: if it is `true`, the kernel prints only errors, so the output of the init system comes first. Other messages go to the browser console (as debug messages).
 - `rootfs`: the url of the rootfs archive to use
 - `fsType`: the type of the filesystem to mount at `/`

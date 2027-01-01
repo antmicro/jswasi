@@ -129,51 +129,65 @@ export function defaultKeymap(table: number): Uint16Array {
   return map;
 }
 
-// Escape sequences of the Linux console
-const SEQUENCES: Record<string, string> = {
+const CHARACTERS: Record<string, string> = {
   Enter: "\r",
   Tab: "\t",
   Backspace: "\x7f",
   Escape: "\x1b",
-  ArrowUp: "\x1b[A",
-  ArrowDown: "\x1b[B",
-  ArrowRight: "\x1b[C",
-  ArrowLeft: "\x1b[D",
-  Home: "\x1b[1~",
-  Insert: "\x1b[2~",
-  Delete: "\x1b[3~",
-  End: "\x1b[4~",
-  PageUp: "\x1b[5~",
-  PageDown: "\x1b[6~",
-  Pause: "\x1b[P",
-  F1: "\x1b[[A",
-  F2: "\x1b[[B",
-  F3: "\x1b[[C",
-  F4: "\x1b[[D",
-  F5: "\x1b[[E",
-  F6: "\x1b[17~",
-  F7: "\x1b[18~",
-  F8: "\x1b[19~",
-  F9: "\x1b[20~",
-  F10: "\x1b[21~",
-  F11: "\x1b[23~",
-  F12: "\x1b[24~",
+};
+// Keys of xterm: `ESC [` with the last character, or with a number and `~`
+const LETTER_KEYS: Record<string, string> = {
+  ArrowUp: "A",
+  ArrowDown: "B",
+  ArrowRight: "C",
+  ArrowLeft: "D",
+  End: "F",
+  Home: "H",
+  F1: "P",
+  F2: "Q",
+  F3: "R",
+  F4: "S",
+};
+const NUMBER_KEYS: Record<string, number> = {
+  Insert: 2,
+  Delete: 3,
+  PageUp: 5,
+  PageDown: 6,
+  F5: 15,
+  F6: 17,
+  F7: 18,
+  F8: 19,
+  F9: 20,
+  F10: 21,
+  F11: 23,
+  F12: 24,
+};
+
+type Key = Pick<KeyboardEvent, "key" | "ctrlKey" | "altKey" | "shiftKey"> & {
+  isAltGr: boolean;
+  // A mode of the terminal
+  hasApplicationKeys: boolean;
 };
 
 // The browser knows the layout of the keyboard, so `key` has the right character
-export function keyText({
-  key,
-  ctrlKey,
-  altKey,
-  getModifierState,
-}: Pick<KeyboardEvent, "key" | "ctrlKey" | "altKey"> & {
-  getModifierState: (modifier: string) => boolean;
-}): string {
-  let text = SEQUENCES[key] ?? ([...key].length === 1 ? key : "");
-  const isAltGr = getModifierState("AltGraph");
+export function keyText(event: Key): string {
+  const { key, ctrlKey, altKey, shiftKey, isAltGr, hasApplicationKeys } = event;
+  const modifiers =
+    1 + (shiftKey ? 1 : 0) + (altKey && !isAltGr ? 2 : 0) + (ctrlKey && !isAltGr ? 4 : 0);
+  if (key in LETTER_KEYS) {
+    if (modifiers > 1) return `\x1b[1;${modifiers}${LETTER_KEYS[key]}`;
+    const isFunctionKey = key[0] === "F";
+    return `\x1b${isFunctionKey || hasApplicationKeys ? "O" : "["}${LETTER_KEYS[key]}`;
+  }
+  if (key in NUMBER_KEYS)
+    return `\x1b[${NUMBER_KEYS[key]}${modifiers > 1 ? `;${modifiers}` : ""}~`;
+  if (key === "Tab" && shiftKey) return "\x1b[Z";
+
+  let text = CHARACTERS[key] ?? ([...key].length === 1 ? key : "");
   if (ctrlKey && !isAltGr && key.length === 1) {
     const code = key.toUpperCase().charCodeAt(0);
     if (key === " ") text = "\0";
+    else if (key === "/") text = "\x1f";
     else if (0x40 <= code && code < 0x60) text = String.fromCharCode(code & 0x1f);
   }
   // Alt also gives other characters on some systems

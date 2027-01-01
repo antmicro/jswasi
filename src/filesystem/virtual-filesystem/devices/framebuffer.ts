@@ -75,7 +75,7 @@ export class Framebuffer {
   private readonly memory: Uint8Array;
   private readonly context: Context;
 
-  private mode: Mode;
+  public mode: Mode;
   private firstLine: number = 0;
   // In the RGBA format
   private readonly colors = new Uint32Array(COLORS);
@@ -99,13 +99,17 @@ export class Framebuffer {
     this.setMode({ width, height, virtualHeight: height, bitsPerPixel: 32 });
   }
 
-  private lineLength({ width, bitsPerPixel } = this.mode): number {
+  static lineLength({ width, bitsPerPixel }: Mode): number {
     return Math.ceil((width * bitsPerPixel) / 32) * 4;
+  }
+
+  get lineLength(): number {
+    return Framebuffer.lineLength(this.mode);
   }
 
   // The part of the memory that the mode uses
   get bytes(): Uint8Array {
-    return this.memory.subarray(0, this.lineLength() * this.mode.virtualHeight);
+    return this.memory.subarray(0, this.lineLength * this.mode.virtualHeight);
   }
 
   private setMode(mode: Mode) {
@@ -175,7 +179,7 @@ export class Framebuffer {
     }
 
     const { width, height, bitsPerPixel } = this.mode;
-    const lineLength = this.lineLength();
+    const { lineLength } = this;
     const start = constants.FRAMEBUFFER_HEADER_SIZE + this.firstLine * lineLength;
     if (bitsPerPixel === 32) {
       const pixels = new Uint32Array(this.buffer, start, width * height);
@@ -221,7 +225,7 @@ export class Framebuffer {
     this.changed();
   }
 
-  private changed() {
+  changed() {
     Atomics.add(this.header, constants.FRAMEBUFFER_CHANGES, 1);
   }
 
@@ -265,7 +269,7 @@ export class Framebuffer {
 
     const lines = Math.floor(
       this.memory.byteLength /
-        this.lineLength({ width, height, virtualHeight: height, bitsPerPixel })
+        Framebuffer.lineLength({ width, height, virtualHeight: height, bitsPerPixel })
     );
     const virtualHeight = Math.min(Math.max(info[field.YRES_VIRTUAL], height), lines);
     const mode = { width, height, virtualHeight, bitsPerPixel };
@@ -303,8 +307,19 @@ export class Framebuffer {
       true
     );
     view.setUint16(38, 1, true); // ypanstep
-    view.setUint32(44, this.lineLength(), true);
+    view.setUint32(44, this.lineLength, true);
     return info;
+  }
+
+  // Set the first colors of the color map, in the format 0xRRGGBB
+  setColors(colors: Uint32Array) {
+    colors.forEach((color, i) => {
+      this.colors[i] =
+        0xff000000 |
+        ((color & 0xff) << 16) |
+        (color & 0xff00) |
+        ((color >> 16) & 0xff);
+    });
   }
 
   // The mode with 8 bits per pixel has a color map
@@ -335,6 +350,8 @@ export class Framebuffer {
 export class FramebufferDeviceDriver implements DeviceDriver {
   private devfs: DeviceFilesystem;
   public framebuffer: Framebuffer | undefined = undefined;
+  // Called before each refresh of the screen, the console draws its text there
+  public onRefresh: () => void = () => {};
 
   async initDriver({ devfs }: { devfs: DeviceFilesystem }): Promise<number> {
     this.devfs = devfs;
@@ -350,6 +367,7 @@ export class FramebufferDeviceDriver implements DeviceDriver {
     this.framebuffer = framebuffer;
     const refresh = () => {
       if (this.framebuffer !== framebuffer) return;
+      this.onRefresh();
       framebuffer.refresh();
       requestAnimationFrame(refresh);
     };

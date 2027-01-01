@@ -12,6 +12,9 @@ import { formatKernelLog } from "./utils.js";
 // @ts-ignore
 import untar from "./third_party/js-untar.js";
 import { HtermDeviceDriver } from "./filesystem/virtual-filesystem/terminals/hterm-terminal.js";
+import { TerminalDescriptor } from "./filesystem/virtual-filesystem/terminals/terminal-descriptor.js";
+import { CONSOLE_NUMBER } from "./filesystem/virtual-filesystem/terminals/console.js";
+import { InputDeviceDriver } from "./filesystem/virtual-filesystem/devices/input.js";
 import { JsInterface, ProcessStream, StdioFifos, createStdioFifos } from "./js-interface.js";
 
 declare global {
@@ -32,10 +35,21 @@ export class Jswasi {
   private devFsPromise: Promise<void>;
   public jsInterface: JsInterface;
 
-  private getFirstTerminal() {
+  // The function that prints text on the first terminal, or on the console if
+  // the init system uses it
+  private getPrint(): ((text: string) => void) | undefined {
     const driver = this.driverManager.getDriver(major.MAJ_HTERM) as HtermDeviceDriver;
-    return driver.terminals[0]?.terminal;
+    const terminal = driver.terminals[0]?.terminal;
+    if (terminal) return (text) => terminal.io.print(text);
+
+    const input = this.driverManager.getDriver(major.MAJ_INPUT) as InputDeviceDriver;
+    const console = input.terminals[CONSOLE_NUMBER];
+    return this.usesConsole && console
+      ? (text) => console.sendTerminalOutput(text)
+      : undefined;
   }
+
+  private usesConsole: boolean = false;
 
   // Undefined until the kernel config is known, messages wait for it
   private quiet: boolean | undefined = undefined;
@@ -59,13 +73,9 @@ export class Jswasi {
   }
 
   private __printLine(msg: string, line: string) {
-    const term = this.getFirstTerminal();
-    if (!term) {
-      console.log(msg);
-      return;
-    }
-
-    term.io.println(line);
+    const print = this.getPrint();
+    if (print) print(`${line}\r\n`);
+    else console.log(msg);
   }
 
   constructor() {
@@ -132,7 +142,11 @@ export class Jswasi {
     pipeStdio: boolean
   ): Promise<ProcessStream | undefined | void> {
     await this.devFsPromise;
-    if (config !== undefined) this.setQuiet(config.quiet ?? false);
+    const readConfig = ({ console, quiet = false }: KernelConfig) => {
+      this.usesConsole = !pipeStdio && /^\/dev\/tty[01]$/.test(console);
+      this.setQuiet(quiet);
+    };
+    if (config !== undefined) readConfig(config);
 
     if (!navigator.storage.getDirectory) {
       this.__printError(
@@ -168,7 +182,7 @@ export class Jswasi {
     if (config == undefined) {
       this.__printk('Reading kernel config');
       config = await getKernelConfig(this.topLevelFs);
-      this.setQuiet(config.quiet ?? false);
+      readConfig(config);
     }
 
     if (
@@ -267,7 +281,7 @@ export class Jswasi {
 
     // This is a hacky way of adding a foreground to a process
     const __res = await this.topLevelFs.open("/dev/ttyH0");
-    const tty = __res.err === constants.WASI_ESUCCESS ?
+    let tty = __res.err === constants.WASI_ESUCCESS ?
       { maj: major.MAJ_HTERM, min: 0 } : null;
 
     const fds: Record<number, DescriptorEntry> = {
@@ -297,6 +311,7 @@ export class Jswasi {
       );
       if (err === constants.WASI_ESUCCESS) {
         for (const fd of [0, 1, 2]) fds[fd] = new DescriptorEntry(desc);
+        if (desc instanceof TerminalDescriptor) tty = desc.terminal.tty;
       } else {
         this.__printError(`Could not open the console ${config.console}`);
       }
@@ -330,7 +345,7 @@ export class Jswasi {
 
   // setup filesystem
   private async initFs(fs: TopLevelFs, tar: ArrayBuffer) : Promise<number> {
-    const term = this.quiet ? undefined : this.getFirstTerminal();
+    const print = this.quiet ? undefined : this.getPrint();
 
     this.__printk("Extracting rootfs");
     const untared = await untar(tar);
@@ -339,9 +354,9 @@ export class Jswasi {
     let lastProgress = 0;
     function printProgress(i: number, isLast: boolean = false) {
       const now = performance.now();
-      if (!term || (!isLast && now - lastProgress < PROGRESS_INTERVAL)) return;
+      if (!print || (!isLast && now - lastProgress < PROGRESS_INTERVAL)) return;
       lastProgress = now;
-      term.io.print(
+      print(
         `\r\x1b[2K${formatKernelLog("")}Written ${i} of ${untared.length} files...`
       );
     }
@@ -386,7 +401,7 @@ export class Jswasi {
     const err = await finishWrites();
     if (err !== constants.WASI_ESUCCESS) return err;
     printProgress(untared.length, true);
-    if (term) term.io.println("");
+    if (print) print("\r\n");
     return constants.WASI_ESUCCESS;
   }
 }

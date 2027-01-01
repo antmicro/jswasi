@@ -5,6 +5,9 @@ import {
   VT_REQUEST,
 } from "./terminal-descriptor.js";
 import { DEFAULT_HTERM_TERMIOS } from "./hterm-terminal.js";
+import { Screen } from "./screen.js";
+import { TextRenderer } from "./text-renderer.js";
+import { Framebuffer } from "../devices/framebuffer.js";
 import {
   KEYMAP_SIZE,
   defaultKeymap,
@@ -58,30 +61,124 @@ const KD_GRAPHICS = 1;
 const KEYMAPS = 4;
 const VT_MODE_SIZE = 8;
 
-// The only virtual terminal. It gets keys from the page, but it does not draw
-// text: programs draw on the framebuffer.
+// The size without a framebuffer
+const DEFAULT_SIZE = { columns: 80, rows: 25 };
+
+// The only virtual terminal. It gets keys from the page and shows text on the
+// framebuffer, if there is one.
 export const CONSOLE_NUMBER = 1;
 
 export class Console extends AbstractTermiosTerminal {
   public keyboardMode: keyboardMode = keyboardMode.UNICODE;
-  public displayMode: number = 0;
   public vtMode = new Uint8Array(VT_MODE_SIZE);
   public keymaps = Array.from({ length: KEYMAPS }, (_, i) => defaultKeymap(i));
 
-  constructor(tty: TTY) {
+  private displayMode: number = 0;
+  private screen: Screen;
+  private renderer: TextRenderer | undefined = undefined;
+  // Programs can use the framebuffer without the console, so it is empty until
+  // there is some text
+  private hasText: boolean = false;
+  private drawnMode: object | undefined = undefined;
+  private decoder = new TextDecoder();
+
+  constructor(
+    tty: TTY,
+    private processManager: ProcessManager,
+    private getFramebuffer: () => Framebuffer | undefined
+  ) {
     super({ ...DEFAULT_HTERM_TERMIOS, cc: DEFAULT_HTERM_TERMIOS.cc.slice() });
     this.tty = tty;
+    const { columns, rows } = DEFAULT_SIZE;
+    this.screen = new Screen(columns, rows, (text) =>
+      this.processTerminalInput(this.processManager, text)
+    );
   }
 
-  protected override printTerminal(_data: string): void {}
+  protected override printTerminal(data: string): void {
+    this.updateSize();
+    this.hasText = true;
+    this.screen.write(data);
+  }
+
+  // Characters can be divided between writes
+  write(data: ArrayBuffer) {
+    this.sendTerminalOutput(this.decoder.decode(data, { stream: true }));
+  }
+
+  // The size depends on the mode of the framebuffer
+  private updateSize() {
+    const { screen } = this;
+    const mode = this.getFramebuffer()?.mode;
+    const { columns, rows } = mode ? TextRenderer.screenSize(mode) : DEFAULT_SIZE;
+    if (columns === screen.columns && rows === screen.rows) return;
+
+    screen.resize(columns, rows);
+    for (const pid of this.processManager.foregroundProcesses(this))
+      this.processManager.publishEvent(constants.WASI_EXT_EVENT_WINCH, pid);
+  }
 
   override getScreenSize(): Winsize {
-    return { cellsWidth: 80, cellsHeight: 25, pxWidth: 0, pxHeight: 0 };
+    this.updateSize();
+    const mode = this.getFramebuffer()?.mode;
+    return {
+      cellsWidth: this.screen.columns,
+      cellsHeight: this.screen.rows,
+      pxWidth: mode?.width ?? 0,
+      pxHeight: mode?.height ?? 0,
+    };
+  }
+
+  // Has to be called for each refresh of the screen
+  refresh() {
+    const framebuffer = this.getFramebuffer();
+    if (framebuffer === undefined || !this.hasText || this.displayMode === KD_GRAPHICS)
+      return;
+
+    this.updateSize();
+    this.renderer ??= new TextRenderer();
+    // The picture is empty after a change of the mode
+    if (framebuffer.mode !== this.drawnMode) this.renderer.invalidate();
+    this.drawnMode = framebuffer.mode;
+    this.renderer.draw(this.screen, framebuffer);
+  }
+
+  get isGraphical(): boolean {
+    return this.displayMode === KD_GRAPHICS;
+  }
+
+  setKeyboardMode(mode: keyboardMode) {
+    const isText = (value: keyboardMode) =>
+      value === keyboardMode.XLATE || value === keyboardMode.UNICODE;
+    if (isText(mode) && !isText(this.keyboardMode)) {
+      // The next program can not use the remaining codes of keys
+      this.readToUser(this.dataForUser());
+      // Programs that read raw keys often leave their picture
+      this.renderer?.invalidate();
+    }
+    this.keyboardMode = mode;
+  }
+
+  // Programs that draw on the framebuffer turn text off
+  setDisplayMode(mode: number) {
+    if (mode !== KD_GRAPHICS) this.renderer?.invalidate();
+    this.displayMode = mode;
+  }
+
+  paste(text: string) {
+    if (
+      this.keyboardMode !== keyboardMode.XLATE &&
+      this.keyboardMode !== keyboardMode.UNICODE
+    )
+      return;
+    // Enter sends CR, and a pasted text can not end the paste mode on its own
+    text = text.replace(/\r?\n/g, "\r").replaceAll("\x1b", "");
+    if (this.screen.hasBracketedPaste) text = `\x1b[200~${text}\x1b[201~`;
+    this.processTerminalInput(this.processManager, text);
   }
 
   // `event` is undefined if the key is released without an event
   handleKey(
-    processManager: ProcessManager,
     key: number | undefined,
     isPressed: boolean,
     event?: KeyboardEvent
@@ -93,7 +190,7 @@ export class Console extends AbstractTermiosTerminal {
       case keyboardMode.MEDIUMRAW: {
         if (key === undefined) return;
         const codes = this.keyboardMode === keyboardMode.RAW ? scanCodes : mediumRawCodes;
-        this.pushBytes(processManager, Uint8Array.from(codes(key, isPressed)));
+        this.pushBytes(this.processManager, Uint8Array.from(codes(key, isPressed)));
         return;
       }
       default: {
@@ -102,9 +199,11 @@ export class Console extends AbstractTermiosTerminal {
           key: event.key,
           ctrlKey: event.ctrlKey,
           altKey: event.altKey,
-          getModifierState: (modifier) => event.getModifierState(modifier),
+          shiftKey: event.shiftKey,
+          isAltGr: event.getModifierState("AltGraph"),
+          hasApplicationKeys: this.screen.hasApplicationKeys,
         });
-        if (text !== "") this.processTerminalInput(processManager, text);
+        if (text !== "") this.processTerminalInput(this.processManager, text);
       }
     }
   }
@@ -125,6 +224,7 @@ export class ConsoleDescriptor extends TerminalDescriptor {
   override async write(
     buffer: ArrayBuffer
   ): Promise<{ err: number; written: bigint }> {
+    this.console.write(buffer);
     return { err: constants.WASI_ESUCCESS, written: BigInt(buffer.byteLength) };
   }
 
@@ -150,14 +250,14 @@ export class ConsoleDescriptor extends TerminalDescriptor {
         return constants.WASI_ESUCCESS;
       case keyboardRequest.KDSKBMODE:
         if (buf[0] > keyboardMode.OFF) return constants.WASI_EINVAL;
-        console.keyboardMode = buf[0];
+        console.setKeyboardMode(buf[0]);
         return constants.WASI_ESUCCESS;
       case keyboardRequest.KDGETMODE:
-        buf[0] = console.displayMode;
+        buf[0] = console.isGraphical ? KD_GRAPHICS : 0;
         return constants.WASI_ESUCCESS;
       case keyboardRequest.KDSETMODE:
         if (buf[0] > KD_GRAPHICS) return constants.WASI_EINVAL;
-        console.displayMode = buf[0];
+        console.setDisplayMode(buf[0]);
         return constants.WASI_ESUCCESS;
       // struct kbentry: map, key, value
       case keyboardRequest.KDGKBENT:
