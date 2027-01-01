@@ -1,4 +1,5 @@
 import * as constants from "../../constants.js";
+import { VERSION_BANNER } from "../../kernel-log.js";
 import ProcessManager, { ProcessInfo } from "../../process-manager.js";
 import { Filestat, getInodeRandom } from "../filesystem.js";
 
@@ -254,12 +255,18 @@ class FilesystemsFile extends AbstractProcFile {
 class CpuinfoFile extends AbstractProcFile {
   read(): string {
     return Array.from(
-      { length: getSystemTimes().cpus },
+      { length: processManager.getCpus() },
       (_, index) =>
         `processor\t: ${index}\n` +
         `model name\t: WebAssembly\n` +
         `address sizes\t: 32 bits virtual\n\n`
     ).join("");
+  }
+}
+
+class VersionFile extends AbstractProcFile {
+  read(): string {
+    return `${VERSION_BANNER}\n`;
   }
 }
 
@@ -280,7 +287,7 @@ class LoadavgFile extends AbstractProcFile {
 }
 
 function getSystemTimes(): { cpus: number; user: number; idle: number } {
-  const cpus = globalThis.navigator?.hardwareConcurrency ?? 1;
+  const cpus = processManager.getCpus();
   const user = Object.values(processManager.processInfos).reduce(
     (sum, info) => sum + getCpuTime(info, true),
     Math.round(processManager.terminatedCpuTime)
@@ -558,6 +565,7 @@ export class TopLevelDirectory extends AbstractProcDirectory {
     filesystems: FilesystemsFile,
     cpuinfo: CpuinfoFile,
     stat: SystemStatFile,
+    version: VersionFile,
     uptime: UptimeFile,
     loadavg: LoadavgFile,
     meminfo: MeminfoFile,

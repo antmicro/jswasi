@@ -1,3 +1,5 @@
+import { BUILD_TIME, VERSION } from "./version.js";
+
 const MAX_SIZE = 64 * 1024;
 
 export const enum logLevel {
@@ -11,6 +13,22 @@ export const enum klogType {
   READ_CLEAR = 4,
   CLEAR = 5,
   SIZE_BUFFER = 10,
+}
+
+export const VERSION_BANNER = `jswasi version ${VERSION} ${BUILD_TIME}`;
+
+// The first messages, in the format of Linux. `memory` is in bytes.
+export function getBootMessages(
+  memory: { total: number; used: number },
+  cpus: number
+): string[] {
+  const toKB = (bytes: number) => `${Math.round(bytes / 1024)}K`;
+  const { total, used } = memory;
+  return [
+    VERSION_BANNER,
+    `Memory: ${toKB(total - used)}/${toKB(total)} available (${toKB(used)} reserved)`,
+    `smp: Brought up 1 node, ${cpus} CPU${cpus === 1 ? "" : "s"}`,
+  ];
 }
 
 // Messages of the kernel for programs, in the format of Linux. The oldest ones

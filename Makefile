@@ -21,6 +21,8 @@ index_dist := $(dist_dir)/index.html
 resources_dist := $(subst $(assets_dir),$(resources_dist_dir),$(shell find $(assets_dir) -type f ! -name '*.html'))
 
 VERSION := $(shell cat $(project_dir)/src/VERSION)
+# As in the Linux kernel. SOURCE_DATE_EPOCH sets the time for reproducible builds.
+BUILD_TIME := $(shell LC_ALL=C date -u $(if $(SOURCE_DATE_EPOCH),-d @$(SOURCE_DATE_EPOCH)) "+%a %b %e %H:%M:%S UTC %Y")
 
 
 .PHONY: standalone
@@ -41,8 +43,9 @@ $(dist_dir) $(work_dir) $(resources_dist_dir) $(resources_work_dir) $(third_part
 	mkdir -p $@
 
 
-$(jswasi_compiled): %: $(jswasi_sources) $(third_party_work_dir)/js-untar.js $(third_party_work_dir)/vfs.js $(third_party_work_dir)/idb-keyval.js
+$(jswasi_compiled) &: $(jswasi_sources) $(project_dir)/src/VERSION $(third_party_work_dir)/js-untar.js $(third_party_work_dir)/vfs.js $(third_party_work_dir)/idb-keyval.js
 	tsc
+	printf 'export const VERSION = "%s";\nexport const BUILD_TIME = "%s";\n' '$(VERSION:v%=%)' '$(BUILD_TIME)' > $(work_dir)/version.js
 
 
 $(resources_work_dir)/%: $(assets_dir)/% | $(resources_work_dir)

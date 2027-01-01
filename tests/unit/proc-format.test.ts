@@ -1,3 +1,4 @@
+import { VERSION_BANNER } from "../../src/kernel-log";
 import { describe, test, expect, beforeEach, afterEach } from "@jest/globals";
 import ProcessManager, { DescriptorEntry, FdTable } from "../../src/process-manager";
 import { createDeviceFilesystem } from "../../src/filesystem/virtual-filesystem/devices/device-filesystem";
@@ -295,6 +296,10 @@ describe("Test format of proc files", () => {
     expect(cpu).toMatch(/^cpu  1500 0 0 \d+ 0 0 0 0 0 0$/);
     expect(rest).toContain("processes 2");
     expect(await read("/proc/uptime")).toMatch(/^\d+\.\d\d \d+\.\d\d\n$/);
+  });
+
+  test("The version should be the first message of the kernel", async () => {
+    expect(await read("/proc/version")).toBe(`${VERSION_BANNER}\n`);
   });
 
   test("Processors should be listed", async () => {

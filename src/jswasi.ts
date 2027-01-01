@@ -8,7 +8,7 @@ import {
   DriverManager,
   major,
 } from "./filesystem/virtual-filesystem/devices/driver-manager.js";
-import { logLevel } from "./kernel-log.js";
+import { getBootMessages, logLevel } from "./kernel-log.js";
 import { formatKernelLog } from "./utils.js";
 // @ts-ignore
 import untar from "./third_party/js-untar.js";
@@ -95,6 +95,9 @@ export class Jswasi {
     this.driverManager = new DriverManager();
     this.topLevelFs = new TopLevelFs();
     this.processManager = new ProcessManager("process.js", this.topLevelFs, this.driverManager);
+    const { processManager } = this;
+    for (const message of getBootMessages(processManager.getMemory(), processManager.getCpus()))
+      this.__printk(message);
     this.devFsPromise = createDeviceFilesystem(this.driverManager, this.processManager).then(devfs => {
       this.deviceFilesystem = devfs;
     });

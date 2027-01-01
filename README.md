@@ -21,6 +21,9 @@ To build the project this way, you also need to have `esbuild` installed.
 On Debian-like distributions you can install it by running `apt install esbuild`.
 Note that the minified version of the project is a _script_ rather than a _module_.
 
+The kernel shows its version from `src/VERSION` and the time of the build in the first line of `dmesg` and in `/proc/version`.
+For reproducible builds, set `SOURCE_DATE_EPOCH`.
+
 # Running
 
 The project can be run in the standalone mode by serving the `dist/` directory with an HTTP server of your choice.

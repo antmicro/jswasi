@@ -405,6 +405,10 @@ export default class ProcessManager {
     return { total: Math.max(DEFAULT_TOTAL_MEMORY, used), used };
   }
 
+  getCpus(): number {
+    return globalThis.navigator?.hardwareConcurrency ?? 1;
+  }
+
   // This method wraps syscallCallback with HtermDeviceDriver.wrapCallback method that
   // prints the error message to all terminals upon catching a exception so that user knows
   // what caused the kernel panic
