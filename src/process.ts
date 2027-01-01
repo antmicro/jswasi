@@ -64,6 +64,7 @@ import {
 } from "./types.js";
 import { SharedMemoryMappings } from "./shared-memory-mapping.js";
 import type { Attachment } from "./shared-memory.js";
+import { DynamicLinker, Library } from "./dynamic-linker.js";
 import { FramebufferMapping } from "./framebuffer-mapping.js";
 import { ModuleMemoryInfo } from "./memory-import.js";
 
@@ -76,6 +77,7 @@ type WASIModuleImports = {
   env?: {
     memory: WebAssembly.Memory;
   };
+  jswasi_dl?: WebAssembly.ModuleImports;
 };
 
 type WASICallbacks = {
@@ -237,6 +239,9 @@ let sharedMemory: SharedMemoryMappings | undefined = undefined;
 let inheritedAttachments: Attachment[] = [];
 // Shows the kernel that the thread waits, but not in a syscall
 let waitState: Int32Array | undefined = undefined;
+// Undefined if the program has no shared libraries
+let libraries: Library[] | undefined = undefined;
+let linker: DynamicLinker | undefined = undefined;
 // Set in a child created by fork: a copy of the memory of the parent and the
 // argument of wasi_fork_start
 let forkState: { memory: ArrayBuffer; arg: number } | undefined = undefined;
@@ -247,7 +252,7 @@ onmessage = async (e) => {
     let segments: SharedArrayBuffer | undefined;
     if (e.data[0] === "start") {
       started = true;
-      [, mod, myself, programArgs, env, memoryInfo, signalState, framebuffer, segments, waitState] = e.data;
+      [, mod, myself, programArgs, env, memoryInfo, signalState, framebuffer, segments, waitState, libraries] = e.data;
       openFramebuffer(framebuffer);
       openSharedMemory(segments);
 
@@ -258,14 +263,14 @@ onmessage = async (e) => {
       }
     } else if (e.data[0] === "start_thread") {
       started = true;
-      [, mod, myself, memory, threadStartArgs, env, memoryInfo, signalState, framebuffer, segments, waitState] = e.data;
+      [, mod, myself, memory, threadStartArgs, env, memoryInfo, signalState, framebuffer, segments, waitState, libraries] = e.data;
       openFramebuffer(framebuffer);
       openSharedMemory(segments);
       await start_wasm();
     } else if (e.data[0] === "start_fork") {
       started = true;
       let parentMemory, arg;
-      [, mod, myself, programArgs, env, memoryInfo, signalState, framebuffer, parentMemory, arg, segments, inheritedAttachments, waitState] = e.data;
+      [, mod, myself, programArgs, env, memoryInfo, signalState, framebuffer, parentMemory, arg, segments, inheritedAttachments, waitState, libraries] = e.data;
       openFramebuffer(framebuffer);
       openSharedMemory(segments);
       forkState = { memory: parentMemory, arg };
@@ -361,6 +366,7 @@ function waitForKernel(lock: Int32Array) {
   Atomics.wait(lock, 0, -1);
   stopIfTerminated();
   sharedMemory?.afterSyscall();
+  linker?.synchronize();
 }
 
 function doExit(exitCode: number) {
@@ -1430,6 +1436,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
       case "thread_wait":
       case "thread_continue": {
         setWaiting(command === "thread_wait");
+        if (command === "thread_continue") linker?.synchronize();
         return { exitStatus: constants.WASI_ESUCCESS, outputSize: 0 };
       }
       case "take_signals": {
@@ -2126,6 +2133,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     if (framebufferMapping?.isMapped && framebufferMapping.remainingTime <= 0)
       framebufferMapping.copy(memory.buffer);
     sharedMemory?.duringComputation();
+    linker?.synchronize();
 
     // It has to be fast, so there is no debug message
     return constants.WASI_ESUCCESS;
@@ -2666,10 +2674,27 @@ function WASIThreads(): WASIThreadsCallbacks {
   }
 }
 
+function openLinker(module: WebAssembly.Module, moduleImports: WASIModuleImports) {
+  if (libraries === undefined) return;
+  linker = new DynamicLinker(memory, module, libraries, (changed) => {
+    libraries = changed;
+    sendToKernel(["libraries", changed]);
+  });
+  moduleImports.jswasi_dl = linker.imports;
+}
+
 async function startThread(module: WebAssembly.Module, moduleImports: WASIModuleImports) {
   moduleImports.env = { memory };
   if (isDebug()) workerConsoleLog(`WebAssembly.instantiate thread`);
+  openLinker(module, moduleImports);
   instance = await instantiate(module, moduleImports);
+
+  if (linker !== undefined) {
+    // See `struct start_args` in pthread_create.c of wasi-libc
+    const [stack, tls] = new Uint32Array(memory.buffer, threadStartArgs, 2);
+    linker.attach(instance);
+    linker.startThread(stack, tls);
+  }
 
   // @ts-ignore
   instance.exports.wasi_thread_start(myself, threadStartArgs);
@@ -2737,7 +2762,9 @@ async function importWasmModule(
 
   if (isDebug()) workerConsoleLog("WebAssembly.instantiate");
 
+  openLinker(module, moduleImports);
   instance = await instantiate(module, moduleImports);
+  linker?.attach(instance);
   if (!memoryInfo?.isShared)
     memory = instance.exports["memory"] as WebAssembly.Memory;
 
@@ -2753,6 +2780,9 @@ async function importWasmModule(
 
       framebufferMapping?.inherit(memory.buffer);
       attachInherited();
+      // See `struct fork_state` in wasi_posix.c
+      if (linker !== undefined)
+        linker.startFork(new Uint32Array(memory.buffer, arg, 3)[2]);
       // @ts-ignore
       instance.exports["wasi_fork_start"](myself, arg);
       doExit(0);

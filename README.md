@@ -96,6 +96,13 @@ The kernel writes its changes to the segment when a process writes to a descript
 It reads changes of other processes after each syscall.
 Shared memory needs a browser with a growable `SharedArrayBuffer`. Without it, `shmget` returns `ENOSYS`.
 
+## Shared libraries
+
+Programs can use shared libraries and `dlopen`, if they were made with `wasi-posix-cc --dynamic` of [wasi_ext_lib](https://github.com/antmicro/wasi_ext_lib).
+The root filesystem needs `/usr/lib/ld-jswasi.so`, which has the C library and starts these programs.
+The kernel looks for libraries in `LD_LIBRARY_PATH`, `/lib`, `/usr/lib` and `/usr/local/lib`, compiles each one only one time, and shows missing libraries in the kernel log (`dmesg`).
+Each thread has its own instance of each library, so threads of programs with many large libraries start slower and need more memory.
+
 ## Filesystems
 
 ### Virtual filesystem

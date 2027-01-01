@@ -64,6 +64,7 @@ import ProcessManager, { DEFAULT_WORK_DIR, DescriptorEntry, FdTable } from "./pr
 import { EventSource } from "./devices.js";
 import { TerminalDescriptor } from "./filesystem/virtual-filesystem/terminals/terminal-descriptor.js";
 import { socketCall } from "./filesystem/virtual-filesystem/devices/socket.js";
+import type { Library } from "./dynamic-linker.js";
 import { KernelLog, klogType, logLevel } from "./kernel-log.js";
 import {
   basename,
@@ -114,7 +115,7 @@ const PROCESS_SYSCALLS = [
 ];
 
 // The process does not wait for a reply
-const MESSAGES = ["console", "log"];
+const MESSAGES = ["console", "log", "libraries"];
 
 export default async function syscallCallback(
   event: MessageEvent,
@@ -184,6 +185,12 @@ async function handleSyscall(
         formatKernelLog(`${processName}[${processId}]: ${data}`),
         logLevel.ERROR
       );
+      break;
+    }
+    case "libraries": {
+      // New threads load them also
+      const { tgid } = processManager.processInfos[processId];
+      processManager.processInfos[tgid].libraries = data as Library[];
       break;
     }
     case "klogctl": {

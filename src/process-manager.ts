@@ -15,9 +15,20 @@ import {
   getWasmImportedMemoryInfo,
   ModuleMemoryInfo,
 } from "./memory-import.js";
-import { KernelLog } from "./kernel-log.js";
+import {
+  getLibraryInfo,
+  INTERPRETER,
+  Library,
+  LIBRARY_PATHS,
+} from "./dynamic-linker.js";
+import { KernelLog, logLevel } from "./kernel-log.js";
 import { SharedMemory } from "./shared-memory.js";
-import { MAX_TIMER_DELAY, basename, elapsedLowerTime } from "./utils.js";
+import {
+  MAX_TIMER_DELAY,
+  basename,
+  elapsedLowerTime,
+  formatKernelLog,
+} from "./utils.js";
 
 export const DEFAULT_WORK_DIR = "/home/ant";
 export const DEFAULT_ENV = {
@@ -166,6 +177,7 @@ const STOP_BY_DEFAULT =
 type Program = {
   module: WebAssembly.Module;
   memoryInfo: ModuleMemoryInfo;
+  libraries?: Library[];
 };
 
 const MAX_SHEBANG_LENGTH = 130;
@@ -228,6 +240,8 @@ export class ProcessInfo {
   // Code of the program, it may be an interpreter of `cmd`
   public module: WebAssembly.Module | null = null;
   public memoryInfo: ModuleMemoryInfo | null = null;
+  // Shared libraries and the program, then `module` is the dynamic linker
+  public libraries: Library[] | undefined = undefined;
   // Time that the process spent outside of syscalls and locks, in milliseconds
   public cpuTime = 0;
   // Beginning of the time that is not in cpuTime yet, null in a syscall
@@ -422,7 +436,8 @@ export default class ProcessManager {
   // compiled again only if its file has changed.
   private async loadProgram(
     path: string,
-    isInterpreter: boolean = false
+    isInterpreter: boolean = false,
+    isLibrary: boolean = false
   ): Promise<{
     err: number;
     program?: Program;
@@ -433,7 +448,8 @@ export default class ProcessManager {
       constants.WASI_LOOKUPFLAGS_SYMLINK_FOLLOW
     );
     if (err !== constants.WASI_ESUCCESS) {
-      console.error(`No such ${isInterpreter ? "shell" : "binary"}: ${path}`);
+      if (!isLibrary)
+        console.error(`No such ${isInterpreter ? "shell" : "binary"}: ${path}`);
       return { err };
     }
 
@@ -482,6 +498,57 @@ export default class ProcessManager {
     } finally {
       await desc.close();
     }
+  }
+
+  // Replace a program that needs shared libraries with the dynamic linker
+  private async linkProgram(
+    program: Program,
+    path: string,
+    env: Record<string, string>
+  ): Promise<{ err: number; program?: Program }> {
+    if (getLibraryInfo(program.module) === undefined)
+      return { err: constants.WASI_ESUCCESS, program };
+
+    const fail = (name: string, err: number) => {
+      this.log.add(
+        formatKernelLog(`${path}: can not load shared library ${name}`),
+        logLevel.ERROR
+      );
+      return { err };
+    };
+    const interpreter = await this.loadProgram(INTERPRETER, true, true);
+    if (interpreter.program === undefined)
+      return fail(INTERPRETER, interpreter.err);
+
+    const paths = (env["LD_LIBRARY_PATH"] ?? "").split(":").filter(Boolean);
+    const names = new Set<string>();
+    const libraries: Library[] = [];
+    // Libraries come after the ones that they need
+    const add = async (name: string, module: WebAssembly.Module): Promise<string | undefined> => {
+      names.add(name);
+      for (const needed of getLibraryInfo(module).needed) {
+        if (names.has(needed)) continue;
+        let found: Program | undefined;
+        for (const directory of [...paths, ...LIBRARY_PATHS]) {
+          const result = await this.loadProgram(`${directory}/${needed}`, true, true);
+          found = result.program;
+          if (found !== undefined) break;
+        }
+        if (found === undefined || getLibraryInfo(found.module) === undefined)
+          return needed;
+        const missing = await add(needed, found.module);
+        if (missing !== undefined) return missing;
+      }
+      libraries.push({ name, module });
+      return undefined;
+    };
+    const missing = await add(basename(path), program.module);
+    if (missing !== undefined) return fail(missing, constants.WASI_ENOENT);
+
+    return {
+      err: constants.WASI_ESUCCESS,
+      program: { ...interpreter.program, libraries },
+    };
   }
 
   async spawnProcess(
@@ -559,6 +626,13 @@ export default class ProcessManager {
         args.unshift(basename(interpreter));
         command = interpreter;
       }
+
+      const linked = await this.linkProgram(program, command, env);
+      if (linked.err !== constants.WASI_ESUCCESS) {
+        await this.terminateProcess(id, linked.err);
+        return linked.err;
+      }
+      ({ program } = linked);
     } catch (_) {
       await this.terminateProcess(id, constants.WASI_ENOEXEC);
       throw Error("invalid binary");
@@ -577,6 +651,7 @@ export default class ProcessManager {
       this.processInfos[id].args = args;
       this.processInfos[id].module = program.module;
       this.processInfos[id].memoryInfo = program.memoryInfo;
+      this.processInfos[id].libraries = program.libraries;
       this.processInfos[id].leaveSyscall();
       // TODO: pass module through SharedArrayBuffer to save on copying time (it seems to be a big bottleneck)
       this.processInfos[id].worker.postMessage([
@@ -590,6 +665,7 @@ export default class ProcessManager {
         this.framebufferMemory,
         this.sharedMemory.buffer,
         this.processInfos[id].waitState,
+        program.libraries,
       ]);
     }
 
@@ -630,6 +706,7 @@ export default class ProcessManager {
     child.ignoredSignals = parent.ignoredSignals;
     child.args = parent.args;
     child.module = parent.module;
+    child.libraries = parent.libraries;
     for (const field of [
       constants.FRAMEBUFFER_MAPPING_ADDRESS,
       constants.FRAMEBUFFER_MAPPING_LENGTH,
@@ -657,6 +734,7 @@ export default class ProcessManager {
         this.sharedMemory.buffer,
         this.sharedMemory.attachmentsOf(id),
         child.waitState,
+        child.libraries,
       ],
       [memory]
     );
@@ -669,7 +747,8 @@ export default class ProcessManager {
     processMemory: WebAssembly.Memory,
     startArgsPtr: number,
   ): Promise<number> {
-    const process = this.processInfos[processId];
+    // A thread can start other threads, all of them belong to the process
+    const process = this.processInfos[this.processInfos[processId]?.tgid];
 
     if (process === undefined) {
       return -constants.WASI_ENOENT;
@@ -718,6 +797,7 @@ export default class ProcessManager {
       this.framebufferMemory,
       this.sharedMemory.buffer,
       this.processInfos[id].waitState,
+      process.libraries,
     ]);
 
     return id;

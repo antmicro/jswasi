@@ -40,6 +40,12 @@ beforeEach(async () => {
 });
 
 describe("Test threads", () => {
+  test("Thread of a thread should belong to the process", async () => {
+    const thread = await manager.spawnThread(threads[0], null as any, 0);
+    expect(manager.processInfos[thread].tgid).toBe(process);
+    expect(manager.processInfos[process].children).toContain(thread);
+  });
+
   test("Thread that ends should not stop the process", async () => {
     await call(threads[0], "thread_exit", undefined);
     expect(running()).toEqual([0, process, threads[1]]);
