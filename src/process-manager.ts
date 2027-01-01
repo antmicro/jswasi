@@ -52,18 +52,14 @@ export class DescriptorEntry {
 
 export class FdTable {
   fdt: Record<number, DescriptorEntry> = {};
-  private freeFds: number[] = [];
-  private topFd: number;
 
   constructor(fds: Record<number, DescriptorEntry>) {
     this.fdt = { ...fds };
-    this.topFd = Object.keys(fds).length - 1;
   }
 
   // Descriptors for a new program or, with `isFork`, an exact copy of the table
   public clone(isFork: boolean = false): FdTable {
     var fdTable = new FdTable([]);
-    fdTable.freeFds = this.freeFds.slice(0);
 
     for (let key in this.fdt) {
       if (
@@ -73,13 +69,9 @@ export class FdTable {
         fdTable.fdt[key] = new DescriptorEntry(this.fdt[key].desc);
         if (isFork) fdTable.fdt[key].fdFlags = this.fdt[key].fdFlags;
         fdTable.fdt[key].desc.duplicateFd();
-      } else {
-        fdTable.freeFds.push(Number(key));
       }
     }
 
-    fdTable.freeFds.sort();
-    fdTable.topFd = this.topFd;
     return fdTable;
   }
 
@@ -88,20 +80,11 @@ export class FdTable {
       throw "Entry is undefined";
     }
     let descEntry = new DescriptorEntry(entry);
-    let fd = this.freeFds.shift();
-    if (fd !== undefined) {
-      this.fdt[fd] = descEntry;
-      return fd;
-    } else {
-      fd = ++this.topFd;
-      // User could take arbitrary fd number above topFd before so
-      // we need to find first free fd
-      while (this.fdt[fd] !== undefined) {
-        fd = ++this.topFd;
-      }
-      this.fdt[fd] = descEntry;
-      return fd;
-    }
+    // POSIX: the lowest free number
+    let fd = 0;
+    while (this.fdt[fd] !== undefined) fd++;
+    this.fdt[fd] = descEntry;
+    return fd;
   }
 
   public freeFd(fd: number) {
@@ -109,7 +92,6 @@ export class FdTable {
       throw "descriptor not present in descriptor table";
     }
     delete this.fdt[fd];
-    this.freeFds.push(fd);
   }
 
   public replaceFd(fd: number, entry: DescriptorEntry) {
@@ -131,7 +113,6 @@ export class FdTable {
   }
 
   public setFd(fd: number, entry: DescriptorEntry) {
-    this.prepareToStoreFd(fd);
     // We assume dstFd is closed!
     if (this.fdt[fd] !== undefined) {
       console.log(`setFd: overwrite opened fd = ${fd}`);
@@ -140,22 +121,12 @@ export class FdTable {
   }
 
   public duplicateFd(srcFd: number, dstFd: number) {
-    this.prepareToStoreFd(dstFd);
     // We assume dstFd is closed!
     if (this.fdt[dstFd] !== undefined) {
       console.log(`duplicateFd: overwrite opened fd = ${dstFd}`);
     }
     this.fdt[dstFd] = new DescriptorEntry(this.fdt[srcFd].desc);
     this.fdt[dstFd].desc.duplicateFd();
-  }
-
-  private prepareToStoreFd(fd: number) {
-    // When user want to use arbitary fd number then we drop
-    // this number from freeFds array if exists
-    let idx = this.freeFds.findIndex((element) => element == fd);
-    if (idx >= 0) {
-      this.freeFds.splice(idx, 1);
-    }
   }
 
   tearDown() {
