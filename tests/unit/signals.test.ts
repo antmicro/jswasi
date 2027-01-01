@@ -7,6 +7,7 @@ import { fifoMode } from "../../src/filesystem/virtual-filesystem/devices/fifo";
 import { DriverManager } from "../../src/filesystem/virtual-filesystem/devices/driver-manager";
 import { TopLevelFs } from "../../src/filesystem/top-level-fs";
 import { VirtualFilesystem } from "../../src/filesystem/virtual-filesystem/virtual-filesystem";
+import { lowerTime } from "../../src/utils";
 import * as constants from "../../src/constants";
 
 const EMPTY_MODULE = Uint8Array.of(0, 0x61, 0x73, 0x6d, 1, 0, 0, 0);
@@ -619,6 +620,21 @@ describe("Test accounting", () => {
     await wait;
     expect(process.cpuTime).toBe(cpuTime);
     expect(process.runningSince).not.toBeNull();
+  });
+
+  test("Waiting for a lock should not count", async () => {
+    const process = manager.processInfos[pid];
+    const { cpuTime } = process;
+    Atomics.store(process.waitState, constants.WAIT_STATE_SINCE, lowerTime());
+    await sleep(40);
+    expect(process.isWaiting).toBe(true);
+    expect(cpuTime + process.runningTime).toBeLessThan(20);
+    Atomics.store(process.waitState, constants.WAIT_STATE_TIME, 40);
+    Atomics.store(process.waitState, constants.WAIT_STATE_SINCE, 0);
+    await sleep(40);
+    await syscall(pid, "getpgid", { pid: 0 });
+    expect(process.cpuTime).toBeGreaterThan(30);
+    expect(process.cpuTime).toBeLessThan(75);
   });
 
   test("Waiting for a foreground child should not count", async () => {

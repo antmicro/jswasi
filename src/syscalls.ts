@@ -44,6 +44,7 @@ import {
   ShmgetArgs,
   ForkArgs,
   GetpgidArgs,
+  KlogctlArgs,
   IoctlArgs,
   ClockSub,
   PollEvent,
@@ -63,7 +64,15 @@ import ProcessManager, { DEFAULT_WORK_DIR, DescriptorEntry, FdTable } from "./pr
 import { EventSource } from "./devices.js";
 import { TerminalDescriptor } from "./filesystem/virtual-filesystem/terminals/terminal-descriptor.js";
 import { socketCall } from "./filesystem/virtual-filesystem/devices/socket.js";
-import { basename, msToNs, realpath, nsToTimerDelay, remainingTime } from "./utils.js";
+import { KernelLog, klogType, logLevel } from "./kernel-log.js";
+import {
+  basename,
+  formatKernelLog,
+  msToNs,
+  realpath,
+  nsToTimerDelay,
+  remainingTime,
+} from "./utils.js";
 import { FsaFilesystem } from "./filesystem/fsa-filesystem/fsa-filesystem.js";
 
 declare global {
@@ -104,14 +113,16 @@ const PROCESS_SYSCALLS = [
   "socket",
 ];
 
+// The process does not wait for a reply
+const MESSAGES = ["console", "log"];
+
 export default async function syscallCallback(
   event: MessageEvent,
   processManager: ProcessManager
 ): Promise<void> {
   const [processId, action] = event.data;
   const process = processManager.processInfos[processId];
-  // The process does not wait for the message to be printed
-  const isBlocking = action !== "console";
+  const isBlocking = !MESSAGES.includes(action);
 
   if (isBlocking && process !== undefined) {
     process.enterSyscall();
@@ -142,7 +153,7 @@ async function handleSyscall(
   const processName = fullCommand.substr(fullCommand.lastIndexOf("/") + 1);
 
   // A stopped process waits in its first syscall
-  if (processManager.isStopped(processId) && action !== "console")
+  if (processManager.isStopped(processId) && !MESSAGES.includes(action))
     await processManager.whenContinued(processId);
   if (processManager.processInfos[processId] === undefined) return;
 
@@ -166,6 +177,31 @@ async function handleSyscall(
         "background: black; color:white;",
         "background:default; color: default;"
       );
+      break;
+    }
+    case "log": {
+      processManager.log.add(
+        formatKernelLog(`${processName}[${processId}]: ${data}`),
+        logLevel.ERROR
+      );
+      break;
+    }
+    case "klogctl": {
+      const { sharedBuffer, type, size } = data as KlogctlArgs;
+      const lck = new Int32Array(sharedBuffer, 0, 1);
+      const result = new Int32Array(sharedBuffer, 4, 1);
+
+      if (type === klogType.SIZE_BUFFER) result[0] = KernelLog.size;
+      if (type === klogType.READ_ALL || type === klogType.READ_CLEAR) {
+        const text = processManager.log.read(size);
+        new Uint8Array(sharedBuffer, 8).set(text);
+        result[0] = text.length;
+      }
+      if (type === klogType.CLEAR || type === klogType.READ_CLEAR)
+        processManager.log.clear();
+
+      Atomics.store(lck, 0, constants.WASI_ESUCCESS);
+      Atomics.notify(lck, 0);
       break;
     }
     case "proc_exit": {

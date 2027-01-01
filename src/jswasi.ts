@@ -8,6 +8,7 @@ import {
   DriverManager,
   major,
 } from "./filesystem/virtual-filesystem/devices/driver-manager.js";
+import { logLevel } from "./kernel-log.js";
 import { formatKernelLog } from "./utils.js";
 // @ts-ignore
 import untar from "./third_party/js-untar.js";
@@ -26,6 +27,12 @@ declare global {
 }
 
 const LOAD_AVERAGE_INTERVAL = 5000;
+
+const DEVICE_NAMES: Record<number, string> = {
+  1: "terminal",
+  6: "framebuffer",
+  7: "keyboard and mouse",
+};
 
 export class Jswasi {
   private processManager: ProcessManager;
@@ -62,14 +69,20 @@ export class Jswasi {
   }
 
   // Print a message that is not an error
-  private __printk(msg: string, line: string = msg && formatKernelLog(msg)) {
+  private __printk(msg: string, line?: string) {
+    if (line === undefined) {
+      line = msg && formatKernelLog(msg);
+      if (msg) this.processManager.log.add(line);
+    }
     if (this.quiet === undefined) this.waitingMessages.push({ msg, line });
     else if (this.quiet) console.debug(msg);
     else this.__printLine(msg, line);
   }
 
   private __printError(msg: string) {
-    this.__printLine(msg, formatKernelLog(msg));
+    const line = formatKernelLog(msg);
+    this.processManager.log.add(line, logLevel.ERROR);
+    this.__printLine(msg, line);
   }
 
   private __printLine(msg: string, line: string) {
@@ -90,6 +103,9 @@ export class Jswasi {
 
   public async attachDevice(device: Object, major: major): Promise<number> {
     await this.devFsPromise;
+    this.processManager.log.add(
+      formatKernelLog(`Attaching ${DEVICE_NAMES[major] ?? "device"}`)
+    );
     return this.driverManager.attachDevice(device, major);
   }
 

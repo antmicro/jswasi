@@ -15,8 +15,9 @@ import {
   getWasmImportedMemoryInfo,
   ModuleMemoryInfo,
 } from "./memory-import.js";
+import { KernelLog } from "./kernel-log.js";
 import { SharedMemory } from "./shared-memory.js";
-import { MAX_TIMER_DELAY, basename } from "./utils.js";
+import { MAX_TIMER_DELAY, basename, elapsedLowerTime } from "./utils.js";
 
 export const DEFAULT_WORK_DIR = "/home/ant";
 export const DEFAULT_ENV = {
@@ -211,6 +212,14 @@ export class ProcessInfo {
   public signalState = new Int32Array(
     new SharedArrayBuffer(4 * constants.SIGNAL_STATE_SIZE)
   );
+  // Memory shared with the worker, each thread has its own
+  public waitState = new Int32Array(
+    new SharedArrayBuffer(4 * constants.WAIT_STATE_SIZE)
+  );
+  // Waiting time before `runningSince`
+  private previousWaitingTime = 0;
+  // The result of runningTime must not decrease
+  private lastRunningTime = 0;
   // Foreground child that replaced the process, see `exec` in the spawn syscall
   public execChild: number | null = null;
   // Called when the process is continued, null if it is not stopped
@@ -219,7 +228,7 @@ export class ProcessInfo {
   // Code of the program, it may be an interpreter of `cmd`
   public module: WebAssembly.Module | null = null;
   public memoryInfo: ModuleMemoryInfo | null = null;
-  // Time that the process spent outside of syscalls, in milliseconds
+  // Time that the process spent outside of syscalls and locks, in milliseconds
   public cpuTime = 0;
   // Beginning of the time that is not in cpuTime yet, null in a syscall
   public runningSince: number | null = null;
@@ -292,12 +301,36 @@ export class ProcessInfo {
   // runs only between them
   enterSyscall() {
     if (this.runningSince === null) return;
-    this.cpuTime += performance.now() - this.runningSince;
+    this.cpuTime += this.runningTime;
+    this.previousWaitingTime = this.waitingTime;
+    this.lastRunningTime = 0;
     this.runningSince = null;
   }
 
   leaveSyscall() {
     this.runningSince = performance.now();
+  }
+
+  // In a syscall or for a lock
+  get isWaiting(): boolean {
+    return (
+      this.runningSince === null ||
+      Atomics.load(this.waitState, constants.WAIT_STATE_SINCE) !== 0
+    );
+  }
+
+  private get waitingTime(): number {
+    const time = Atomics.load(this.waitState, constants.WAIT_STATE_TIME);
+    const since = Atomics.load(this.waitState, constants.WAIT_STATE_SINCE);
+    return since === 0 ? time : time + elapsedLowerTime(since);
+  }
+
+  // Time that is not in cpuTime yet
+  get runningTime(): number {
+    if (this.runningSince === null) return 0;
+    const waited = this.waitingTime - this.previousWaitingTime;
+    const time = performance.now() - this.runningSince - waited;
+    return (this.lastRunningTime = Math.max(this.lastRunningTime, time));
   }
 
   get pendingSignals(): number {
@@ -315,6 +348,7 @@ const DEFAULT_TOTAL_MEMORY = 2 ** 32;
 
 export default class ProcessManager {
   public readonly sharedMemory = new SharedMemory();
+  public readonly log = new KernelLog();
 
   public nextProcessId = 0;
   // The process that can't be killed by accident and takes over orphans
@@ -555,6 +589,7 @@ export default class ProcessManager {
         this.processInfos[id].signalState,
         this.framebufferMemory,
         this.sharedMemory.buffer,
+        this.processInfos[id].waitState,
       ]);
     }
 
@@ -621,6 +656,7 @@ export default class ProcessManager {
         arg,
         this.sharedMemory.buffer,
         this.sharedMemory.attachmentsOf(id),
+        child.waitState,
       ],
       [memory]
     );
@@ -681,6 +717,7 @@ export default class ProcessManager {
       process.signalState,
       this.framebufferMemory,
       this.sharedMemory.buffer,
+      this.processInfos[id].waitState,
     ]);
 
     return id;

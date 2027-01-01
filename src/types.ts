@@ -291,6 +291,12 @@ export type SetpgidArgs = {
   pgid: number;
 };
 
+export type KlogctlArgs = {
+  sharedBuffer: SharedArrayBuffer;
+  type: number;
+  size: number;
+};
+
 export type GetpgidArgs = {
   sharedBuffer: SharedArrayBuffer;
   pid: number;

@@ -68,6 +68,11 @@ export function remainingTime(
   return timeout > now ? timeout - now : 0n;
 }
 
+// Time since a point that is in a shared memory as lower bits of Date.now()
+export const lowerTime = () => (Date.now() & 0x7fffffff) || 1;
+export const elapsedLowerTime = (since: number) =>
+  (Date.now() - since) & 0x7fffffff;
+
 export function now(clockId: number, cpuTimeStart: bigint): bigint {
   switch (clockId) {
     case constants.WASI_CLOCK_MONOTONIC:
@@ -198,7 +203,7 @@ export function stringToBool(str: string): boolean {
 }
 
 export function formatKernelLog(msg: string): string {
-  const time = String((window.performance.now() / 1000).toFixed(6)).padStart(12, " ");
+  const time = String((performance.now() / 1000).toFixed(6)).padStart(12, " ");
   return `[${time}] ${msg}`;
 }
 

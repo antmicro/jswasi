@@ -152,6 +152,12 @@ export const FRAMEBUFFER_MAPPING_LENGTH = 5;
 export const FRAMEBUFFER_MAPPING_NEXT_COPY = 6; // lower bits of Date.now()
 export const SIGNAL_STATE_SIZE = 7;
 
+// Fields of the memory with the waiting time of a thread. The kernel can not see
+// that a thread waits for a lock, so the thread writes it there.
+export const WAIT_STATE_TIME = 0; // of completed waiting, in milliseconds
+export const WAIT_STATE_SINCE = 1; // lower bits of Date.now(), 0 if it does not wait
+export const WAIT_STATE_SIZE = 2;
+
 // Memory of the framebuffer: the header and pixels
 export const FRAMEBUFFER_CHANGES = 0; // increases with each change of pixels
 export const FRAMEBUFFER_HEADER_SIZE = 64; // in bytes

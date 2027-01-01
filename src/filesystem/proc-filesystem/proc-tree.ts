@@ -19,10 +19,7 @@ function getCpuTime(info: ProcessInfo, isThread: boolean): number {
   );
   return Math.round(
     infos.reduce(
-      (sum, { cpuTime, runningSince }) =>
-        sum +
-        cpuTime +
-        (runningSince === null ? 0 : performance.now() - runningSince),
+      (sum, { cpuTime, runningTime }) => sum + cpuTime + runningTime,
       0
     )
   );
@@ -30,7 +27,7 @@ function getCpuTime(info: ProcessInfo, isThread: boolean): number {
 
 function getState(info: ProcessInfo): string {
   if (processManager.processInfos[info.tgid]?.continueWaiters != null) return "T";
-  return info.runningSince !== null || info.id === readerPid ? "R" : "S";
+  return info.isWaiting && info.id !== readerPid ? "S" : "R";
 }
 
 const STATE_NAMES: Record<string, string> = {

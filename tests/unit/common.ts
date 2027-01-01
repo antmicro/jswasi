@@ -36,6 +36,8 @@ export function dummyProcessInfos(pid: number): Record<number, ProcessInfo> {
     args: ["foo", "bar"],
     cpuTime: 0,
     runningSince: null,
+    runningTime: 0,
+    isWaiting: true,
     signalState: new Int32Array(3),
     timestamp: Date.now(),
   };
@@ -74,6 +76,8 @@ export function dummyThreadInfos(tgid: number, pid: number): Record<number, Proc
     args: ["foo", "bar"],
     cpuTime: 0,
     runningSince: null,
+    runningTime: 0,
+    isWaiting: true,
     signalState: new Int32Array(3),
     timestamp: Date.now(),
   }

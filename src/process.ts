@@ -49,6 +49,7 @@ import {
   SetsidArgs,
   ForkArgs,
   GetpgidArgs,
+  KlogctlArgs,
   IoctlArgs,
   FdRenumberArgs,
   EventType,
@@ -234,6 +235,8 @@ let framebufferMapping: FramebufferMapping | undefined = undefined;
 // Undefined if the browser does not support it
 let sharedMemory: SharedMemoryMappings | undefined = undefined;
 let inheritedAttachments: Attachment[] = [];
+// Shows the kernel that the thread waits, but not in a syscall
+let waitState: Int32Array | undefined = undefined;
 // Set in a child created by fork: a copy of the memory of the parent and the
 // argument of wasi_fork_start
 let forkState: { memory: ArrayBuffer; arg: number } | undefined = undefined;
@@ -244,7 +247,7 @@ onmessage = async (e) => {
     let segments: SharedArrayBuffer | undefined;
     if (e.data[0] === "start") {
       started = true;
-      [, mod, myself, programArgs, env, memoryInfo, signalState, framebuffer, segments] = e.data;
+      [, mod, myself, programArgs, env, memoryInfo, signalState, framebuffer, segments, waitState] = e.data;
       openFramebuffer(framebuffer);
       openSharedMemory(segments);
 
@@ -255,14 +258,14 @@ onmessage = async (e) => {
       }
     } else if (e.data[0] === "start_thread") {
       started = true;
-      [, mod, myself, memory, threadStartArgs, env, memoryInfo, signalState, framebuffer, segments] = e.data;
+      [, mod, myself, memory, threadStartArgs, env, memoryInfo, signalState, framebuffer, segments, waitState] = e.data;
       openFramebuffer(framebuffer);
       openSharedMemory(segments);
       await start_wasm();
     } else if (e.data[0] === "start_fork") {
       started = true;
       let parentMemory, arg;
-      [, mod, myself, programArgs, env, memoryInfo, signalState, framebuffer, parentMemory, arg, segments, inheritedAttachments] = e.data;
+      [, mod, myself, programArgs, env, memoryInfo, signalState, framebuffer, parentMemory, arg, segments, inheritedAttachments, waitState] = e.data;
       openFramebuffer(framebuffer);
       openSharedMemory(segments);
       forkState = { memory: parentMemory, arg };
@@ -279,6 +282,16 @@ function openFramebuffer(buffer: SharedArrayBuffer | undefined) {
 function openSharedMemory(buffer: SharedArrayBuffer | undefined) {
   if (buffer !== undefined)
     sharedMemory = new SharedMemoryMappings(buffer, () => memory.buffer);
+}
+
+function setWaiting(isWaiting: boolean) {
+  if (waitState === undefined) return;
+  const since = Atomics.load(waitState, constants.WAIT_STATE_SINCE);
+  if (since !== 0)
+    Atomics.add(waitState, constants.WAIT_STATE_TIME, utils.elapsedLowerTime(since));
+  Atomics.store(
+    waitState, constants.WAIT_STATE_SINCE, isWaiting ? utils.lowerTime() : 0
+  );
 }
 
 function attachInherited() {
@@ -300,6 +313,11 @@ function sendToKernel(msg: any, transfer: Transferable[] = []) {
 
 function workerConsoleLog(msg: any) {
   sendToKernel(["console", msg]);
+}
+
+// Programs can read it with klogctl
+function logError(error: any) {
+  sendToKernel(["log", `${error}`]);
 }
 
 // you can control debug logs dynamically based on DEBUG env variable
@@ -1408,6 +1426,12 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           outputSize,
         };
       }
+      // Before and after the thread waits for a lock
+      case "thread_wait":
+      case "thread_continue": {
+        setWaiting(command === "thread_wait");
+        return { exitStatus: constants.WASI_ESUCCESS, outputSize: 0 };
+      }
       case "take_signals": {
         // Returns the mask of pending signals and clears it: uint32 pending
         const outputSize = 4;
@@ -1585,6 +1609,24 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           exitStatus: Atomics.load(lck, 0),
           outputSize: 0,
         };
+      }
+      case "klogctl": {
+        // klogctl needs: int length, char text[size]
+        const { type, size }: { type: number; size: number } = JSON.parse(json);
+        if (outputBuffer.byteLength < 4 + size)
+          return { exitStatus: constants.WASI_ENOBUFS, outputSize: 0 };
+
+        const sharedBuffer = new SharedArrayBuffer(4 + 4 + size);
+        const lck = new Int32Array(sharedBuffer, 0, 1);
+        lck[0] = -1;
+
+        if (isDebug()) workerConsoleLog(`klogctl(${type}, ${size})`);
+
+        sendToKernel(["klogctl", { sharedBuffer, type, size } as KlogctlArgs]);
+        waitForKernel(lck);
+
+        outputBuffer.set(new Uint8Array(sharedBuffer, 4), 0);
+        return { exitStatus: Atomics.load(lck, 0), outputSize: 4 + size };
       }
       case "getpgid": {
         // wasi_ext_lib::getpgid needs: int pgid
@@ -2072,8 +2114,11 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
   function sched_yield() {
     if (signalState !== undefined) {
       // Atomics.wait is slow even if it returns at once
-      if (Atomics.load(signalState, constants.SIGNAL_STATE_STOPPED) !== 0)
+      if (Atomics.load(signalState, constants.SIGNAL_STATE_STOPPED) !== 0) {
+        setWaiting(true);
         Atomics.wait(signalState, constants.SIGNAL_STATE_STOPPED, 1);
+        setWaiting(false);
+      }
       stopIfTerminated();
       if (Atomics.load(signalState, constants.SIGNAL_STATE_PENDING) !== 0)
         return constants.WASI_EINTR;
@@ -2668,6 +2713,7 @@ async function importWasmModule(
     } catch (error) {
       // An error in one thread stops the process
       if (isDebug()) workerConsoleLog(`Error in a thread: ${error}`)
+      logError(error);
       doExit(255);
     }
 
@@ -2719,6 +2765,7 @@ async function importWasmModule(
     doExit(0);
   } catch (error: any) {
     if (isDebug()) workerConsoleLog(`error: ${error}`);
+    logError(error);
     doExit(255);
   }
 }
@@ -2730,6 +2777,7 @@ async function start_wasm() {
       await importWasmModule(mod, WASI);
     } catch (err) {
       if (isDebug()) workerConsoleLog(`Failed instantiating WASM module: ${err}`);
+      logError(err);
       doExit(255);
     }
     if (isDebug()) workerConsoleLog("done.");
