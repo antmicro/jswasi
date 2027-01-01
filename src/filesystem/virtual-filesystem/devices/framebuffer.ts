@@ -53,6 +53,9 @@ const COLOR_MAP_HEADER_SIZE = 8;
 const COLOR_SIZE = 6;
 // The largest mode has the size of the canvas and two pages
 const PAGES = 2;
+// How often a refresh can wait for processes that copy their pictures. After this
+// they are ignored, because a process can stop while it copies.
+const MAX_SKIPPED = 4;
 // The browser does not refresh hidden pages, but programs should continue
 const MAX_REFRESH_INTERVAL = 100;
 
@@ -74,6 +77,9 @@ export class Framebuffer {
   private readonly header: Int32Array;
   private readonly memory: Uint8Array;
   private readonly context: Context;
+  // The largest mode
+  private readonly width: number;
+  private readonly height: number;
 
   public mode: Mode;
   private firstLine: number = 0;
@@ -86,13 +92,21 @@ export class Framebuffer {
   private refreshWaiters: (() => void)[] = [];
   private isBlank: boolean = false;
   private drawnChanges: number | undefined = undefined;
+  private skipped: number = 0;
 
-  constructor(public readonly canvas: Canvas) {
+  // With a largest size, the canvas gets the size of each mode. Without it, the
+  // canvas keeps its size and smaller modes are scaled.
+  constructor(
+    public readonly canvas: Canvas,
+    private readonly maximum?: { width: number; height: number }
+  ) {
     const { width, height } = canvas;
+    this.width = Math.max(width, maximum?.width ?? 0);
+    this.height = Math.max(height, maximum?.height ?? 0);
     this.buffer = new SharedArrayBuffer(
-      constants.FRAMEBUFFER_HEADER_SIZE + width * height * 4 * PAGES
+      constants.FRAMEBUFFER_HEADER_SIZE + this.width * this.height * 4 * PAGES
     );
-    this.header = new Int32Array(this.buffer, 0, 1);
+    this.header = new Int32Array(this.buffer, 0, 2);
     this.memory = new Uint8Array(this.buffer, constants.FRAMEBUFFER_HEADER_SIZE);
     this.context = canvas.getContext("2d") as Context;
     this.colors.forEach((_, i) => (this.colors[i] = 0xff000000 | (i * 0x010101)));
@@ -117,6 +131,7 @@ export class Framebuffer {
     this.mode = mode;
     this.firstLine = 0;
     this.memory.fill(0);
+    if (this.maximum !== undefined) Object.assign(this.canvas, { width, height });
     this.image = this.context.createImageData(width, height);
 
     this.scaler = undefined;
@@ -126,6 +141,11 @@ export class Framebuffer {
       this.context.fillRect(0, 0, this.canvas.width, this.canvas.height);
     }
     this.changed();
+  }
+
+  restoreMode(mode: Mode) {
+    if (JSON.stringify(mode) !== JSON.stringify(this.mode)) this.setMode(mode);
+    this.setBlank(false);
   }
 
   // The pixel at a position in the canvas, both coordinates are between 0 and 1
@@ -144,19 +164,35 @@ export class Framebuffer {
 
   // Has to be called for each refresh of the screen
   refresh() {
-    const changes = Atomics.load(this.header, constants.FRAMEBUFFER_CHANGES);
-    if (changes !== this.drawnChanges) {
-      this.drawnChanges = changes;
-      this.draw();
-    }
+    const changes = this.changes;
+    if (changes !== this.drawnChanges && this.draw()) this.drawnChanges = changes;
     this.refreshWaiters.splice(0).forEach((resolve) => resolve());
   }
 
-  private draw() {
-    this.convert(new Uint32Array(this.image.data.buffer));
+  private get changes(): number {
+    return Atomics.load(this.header, constants.FRAMEBUFFER_CHANGES);
+  }
+
+  private get isCopied(): boolean {
+    return Atomics.load(this.header, constants.FRAMEBUFFER_COPIES) > 0;
+  }
+
+  // Returns false if the picture is not complete
+  private draw(): boolean {
+    const mustDraw = this.skipped === MAX_SKIPPED;
+    const { changes, isCopied } = this;
+    if (!isCopied || mustDraw) this.convert(new Uint32Array(this.image.data.buffer));
+    if ((isCopied || this.isCopied || changes !== this.changes) && !mustDraw) {
+      this.skipped++;
+      return false;
+    }
+    // The process does not exist any more
+    if (isCopied) Atomics.store(this.header, constants.FRAMEBUFFER_COPIES, 0);
+    this.skipped = 0;
+
     if (this.scaler === undefined) {
       this.context.putImageData(this.image, 0, 0);
-      return;
+      return true;
     }
 
     this.scaler.putImageData(this.image, 0, 0);
@@ -169,6 +205,7 @@ export class Framebuffer {
       Math.floor(width * scale),
       Math.floor(height * scale)
     );
+    return true;
   }
 
   // The canvas needs pixels in the RGBA format
@@ -262,8 +299,8 @@ export class Framebuffer {
     if (
       width === 0 ||
       height === 0 ||
-      width > this.canvas.width ||
-      height > this.canvas.height
+      width > this.width ||
+      height > this.height
     )
       return constants.WASI_EINVAL;
 
@@ -359,11 +396,23 @@ export class FramebufferDeviceDriver implements DeviceDriver {
   }
 
   // Processes get the memory when they start, so this has to be called before
-  async initDevice({ canvas }: { canvas: Canvas }): Promise<number> {
+  async initDevice({
+    canvas,
+    maxWidth,
+    maxHeight,
+  }: {
+    canvas: Canvas;
+    maxWidth?: number;
+    maxHeight?: number;
+  }): Promise<number> {
     if (this.framebuffer !== undefined) return constants.WASI_EBUSY;
     if (canvas.width === 0 || canvas.height === 0) return constants.WASI_EINVAL;
 
-    const framebuffer = new Framebuffer(canvas);
+    const maximum =
+      maxWidth !== undefined && maxHeight !== undefined
+        ? { width: maxWidth, height: maxHeight }
+        : undefined;
+    const framebuffer = new Framebuffer(canvas, maximum);
     this.framebuffer = framebuffer;
     const refresh = () => {
       if (this.framebuffer !== framebuffer) return;

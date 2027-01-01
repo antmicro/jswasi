@@ -658,6 +658,10 @@ export class InputDeviceDriver implements TerminalDriver {
         (event.clientY - top - element.clientTop) / element.clientHeight
       );
       this.position ??= this.getPosition(0.5, 0.5);
+      // Programs move the pointer if it is outside of a smaller mode
+      const last = this.getPosition(1, 1);
+      this.position.x = Math.min(this.position.x, last.x);
+      this.position.y = Math.min(this.position.y, last.y);
       dx = position.x - this.position.x;
       dy = position.y - this.position.y;
       this.position = position;

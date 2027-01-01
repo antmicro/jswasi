@@ -55,6 +55,21 @@ beforeEach(async () => {
 });
 
 describe("Test framebuffer device", () => {
+  test("Canvas should get the size of larger modes", async () => {
+    await driver.initDevice({ canvas, maxWidth: 16, maxHeight: 16 });
+    const framebuffer = driver.framebuffer!;
+    const initial = framebuffer.mode;
+    const info = framebuffer.variableInfo();
+    [info[0], info[1]] = [16, 12];
+    expect(framebuffer.setVariableInfo(info)).toBe(constants.WASI_ESUCCESS);
+    expect([canvas.width, canvas.height]).toEqual([16, 12]);
+    expect(framebuffer.bytes.byteLength).toBe(16 * 12 * 4);
+    info[0] = 17;
+    expect(framebuffer.setVariableInfo(info)).toBe(constants.WASI_EINVAL);
+    framebuffer.restoreMode(initial);
+    expect([canvas.width, canvas.height]).toEqual([WIDTH, HEIGHT]);
+  });
+
   test("Device should exist only with a canvas", async () => {
     expect((await open()).err).toBe(constants.WASI_ENOENT);
     expect(await driver.initDevice({ canvas })).toBe(constants.WASI_ESUCCESS);
@@ -180,6 +195,27 @@ describe("Test framebuffer mapping", () => {
     first.copy(memory.buffer);
     for (const words of [memory, otherMemory])
       expect([...words.slice(ADDRESS / 4, ADDRESS / 4 + 2)]).toEqual([1, 2]);
+  });
+
+  test("Pictures that are not complete should not be shown", () => {
+    const header = new Int32Array(driver.framebuffer!.buffer, 0, 2);
+    refresh();
+    putImageData.mockClear();
+    memory[ADDRESS / 4] = 1;
+    first.copy(memory.buffer);
+    header[constants.FRAMEBUFFER_COPIES]++;
+    refresh();
+    expect(putImageData).not.toHaveBeenCalled();
+    header[constants.FRAMEBUFFER_COPIES]--;
+    refresh();
+    expect(putImageData).toHaveBeenCalledTimes(1);
+
+    // The process was killed while it copied
+    header[constants.FRAMEBUFFER_COPIES]++;
+    driver.framebuffer!.changed();
+    for (let i = 0; i < 10; i++) refresh();
+    expect(putImageData).toHaveBeenCalledTimes(2);
+    expect(header[constants.FRAMEBUFFER_COPIES]).toBe(0);
   });
 
   test("Forked process should not restore the old picture", () => {

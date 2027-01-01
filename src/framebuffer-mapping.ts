@@ -16,7 +16,7 @@ export class FramebufferMapping {
   private copied: Uint32Array | undefined = undefined;
 
   constructor(buffer: SharedArrayBuffer, private state: Int32Array) {
-    this.header = new Int32Array(buffer, 0, 1);
+    this.header = new Int32Array(buffer, 0, 2);
     this.target = new Uint32Array(buffer, constants.FRAMEBUFFER_HEADER_SIZE);
   }
 
@@ -69,7 +69,16 @@ export class FramebufferMapping {
       (Date.now() + REFRESH_INTERVAL) | 0
     );
 
-    const source = this.source(memory, words);
+    // The screen does not show a picture that is not complete
+    Atomics.add(this.header, constants.FRAMEBUFFER_COPIES, 1);
+    try {
+      this.copyPixels(this.source(memory, words), words);
+    } finally {
+      Atomics.sub(this.header, constants.FRAMEBUFFER_COPIES, 1);
+    }
+  }
+
+  private copyPixels(source: Uint32Array, words: number) {
     // Another thread made the mapping
     if (this.copied?.length !== words) {
       this.copied = source.slice();

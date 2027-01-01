@@ -160,6 +160,7 @@ export const WAIT_STATE_SIZE = 2;
 
 // Memory of the framebuffer: the header and pixels
 export const FRAMEBUFFER_CHANGES = 0; // increases with each change of pixels
+export const FRAMEBUFFER_COPIES = 1; // number of processes that copy pixels now
 export const FRAMEBUFFER_HEADER_SIZE = 64; // in bytes
 
 // The header of a segment of shared memory has a number that increases with each

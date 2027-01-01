@@ -60,6 +60,7 @@ const enum keyboardMode {
 const KD_GRAPHICS = 1;
 const KEYMAPS = 4;
 const VT_MODE_SIZE = 8;
+const VT_PROCESS = 1;
 
 // The size without a framebuffer
 const DEFAULT_SIZE = { columns: 80, rows: 25 };
@@ -70,7 +71,10 @@ export const CONSOLE_NUMBER = 1;
 
 export class Console extends AbstractTermiosTerminal {
   public keyboardMode: keyboardMode = keyboardMode.UNICODE;
-  public vtMode = new Uint8Array(VT_MODE_SIZE);
+  public vtMode: Uint8Array = new Uint8Array(VT_MODE_SIZE);
+  // The process that controls the terminal, for instance an X server, and a
+  // function that restores the modes if it ends without doing it
+  private owner: { pid: number; restore: () => void } | undefined = undefined;
   public keymaps = Array.from({ length: KEYMAPS }, (_, i) => defaultKeymap(i));
 
   private displayMode: number = 0;
@@ -131,6 +135,9 @@ export class Console extends AbstractTermiosTerminal {
 
   // Has to be called for each refresh of the screen
   refresh() {
+    if (this.owner && this.processManager.processInfos[this.owner.pid] === undefined)
+      this.owner.restore();
+
     const framebuffer = this.getFramebuffer();
     if (framebuffer === undefined || !this.hasText || this.displayMode === KD_GRAPHICS)
       return;
@@ -145,6 +152,29 @@ export class Console extends AbstractTermiosTerminal {
 
   get isGraphical(): boolean {
     return this.displayMode === KD_GRAPHICS;
+  }
+
+  setVtMode(mode: Uint8Array, pid: number) {
+    this.vtMode = mode;
+    if (mode[0] !== VT_PROCESS) {
+      this.owner = undefined;
+      return;
+    }
+    const { keyboardMode, displayMode, keymaps } = this;
+    const termios = { ...this.termios, cc: this.termios.cc.slice() };
+    const savedKeymaps = keymaps.map((map) => map.slice());
+    const framebuffer = this.getFramebuffer();
+    const framebufferMode = framebuffer?.mode;
+    const restore = () => {
+      this.owner = undefined;
+      this.vtMode = new Uint8Array(VT_MODE_SIZE);
+      this.termios = termios;
+      this.keymaps = savedKeymaps;
+      this.setKeyboardMode(keyboardMode);
+      framebuffer?.restoreMode(framebufferMode);
+      this.setDisplayMode(displayMode);
+    };
+    this.owner = { pid: this.processManager.processInfos[pid]?.tgid ?? pid, restore };
   }
 
   setKeyboardMode(mode: keyboardMode) {
@@ -235,7 +265,7 @@ export class ConsoleDescriptor extends TerminalDescriptor {
     type?: number
   ): Promise<number> {
     if (type === KEYBOARD_REQUEST) return this.keyboardIoctl(request, buf);
-    if (type === VT_REQUEST) return this.vtIoctl(request, buf);
+    if (type === VT_REQUEST) return this.vtIoctl(request, buf, workerId);
     return super.ioctl(request, buf, workerId, type);
   }
 
@@ -287,7 +317,7 @@ export class ConsoleDescriptor extends TerminalDescriptor {
     }
   }
 
-  private vtIoctl(request: number, buf: Uint8Array): number {
+  private vtIoctl(request: number, buf: Uint8Array, workerId: number): number {
     const { console } = this;
     const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
     switch (request) {
@@ -299,7 +329,7 @@ export class ConsoleDescriptor extends TerminalDescriptor {
       case vtRequest.VT_SETMODE:
         if (buf.byteLength < VT_MODE_SIZE) return constants.WASI_ENOBUFS;
         if (request === vtRequest.VT_GETMODE) buf.set(console.vtMode);
-        else console.vtMode = buf.slice(0, VT_MODE_SIZE);
+        else console.setVtMode(buf.slice(0, VT_MODE_SIZE), workerId);
         return constants.WASI_ESUCCESS;
       // struct vt_stat: active terminal, signal, terminals in use
       case vtRequest.VT_GETSTATE:

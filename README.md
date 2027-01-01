@@ -60,7 +60,7 @@ As for the embed mode, the `dist/jswasi.js` module exposes a `Jswasi` object tha
 
   The second parameter is the type of the device:
   - `1`: a terminal, `{ terminal }` with an hterm object
-  - `6`: a framebuffer, `{ canvas }` with a canvas whose size is the highest resolution. Programs can use it as `/dev/fb0`, like in Linux: `write`, `mmap` and `ioctl`, modes with 8, 16 and 32 bits per pixel, and two pages. The device does not exist if there is no canvas.
+  - `6`: a framebuffer, `{ canvas }` with a canvas whose size is the highest resolution. Programs can use it as `/dev/fb0`, like in Linux: `write`, `mmap` and `ioctl`, modes with 8, 16 and 32 bits per pixel, and two pages. The device does not exist if there is no canvas. Smaller modes are scaled to the size of the canvas. With `{ canvas, maxWidth, maxHeight }`, modes can be larger, and the canvas gets the size of each mode.
   - `7`: a keyboard and a mouse, `{ element }` with an element of the page that gets their events. The keyboard works when the element has the focus. Programs can use them like in Linux: `/dev/input/event0` (keyboard), `/dev/input/event1` (mouse), `/dev/input/mice`, and the console `/dev/tty0` and `/dev/tty1`, also with raw keyboard modes. To give movements without limits to a program, for instance to a game, call `requestPointerLock` of the element.
 
   ```js

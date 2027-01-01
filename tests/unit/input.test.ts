@@ -6,6 +6,7 @@ import {
   DriverManager,
   major,
 } from "../../src/filesystem/virtual-filesystem/devices/driver-manager";
+import { FramebufferDeviceDriver } from "../../src/filesystem/virtual-filesystem/devices/framebuffer";
 import { InputDeviceDriver } from "../../src/filesystem/virtual-filesystem/devices/input";
 import {
   keyText,
@@ -16,7 +17,12 @@ import { Descriptor } from "../../src/filesystem/filesystem";
 import * as constants from "../../src/constants";
 
 const KDSKBMODE = 0x45;
+const KDGKBMODE = 0x44;
+const KDSETMODE = 0x3a;
+const KDGETMODE = 0x3b;
 const KEYBOARD_REQUEST = 0x4b;
+const VT_SETMODE = 0x02;
+const VT_REQUEST = 0x56;
 const EVENT_REQUEST = 0x45;
 const EVIOCGRAB = 0x90;
 
@@ -24,6 +30,8 @@ let driver: InputDeviceDriver;
 let tfs: TopLevelFs;
 let listeners: Record<string, (event: any) => void>;
 let element: any;
+let processes: Record<number, { tgid: number }>;
+let framebufferDriver: FramebufferDeviceDriver;
 
 const open = async (path: string): Promise<Descriptor> => {
   const { err, desc } = await tfs.open(path);
@@ -78,7 +86,9 @@ beforeEach(async () => {
   await vfs.initialize({});
   await tfs.addMountFs("/", vfs);
   await tfs.createDir("/dev");
+  processes = { 5: { tgid: 5 } };
   const processManager = {
+    processInfos: processes,
     stopBackgroundReader: () => false,
     foregroundProcesses: () => [],
   };
@@ -87,6 +97,7 @@ beforeEach(async () => {
     await createDeviceFilesystem(manager, processManager as any)
   );
   driver = manager.getDriver(major.MAJ_INPUT) as InputDeviceDriver;
+  framebufferDriver = manager.getDriver(major.MAJ_FRAMEBUFFER) as FramebufferDeviceDriver;
 });
 
 describe("Test input devices", () => {
@@ -104,6 +115,27 @@ describe("Test input devices", () => {
   describe("With an element", () => {
     beforeEach(async () => {
       await driver.initDevice({ element });
+    });
+
+    test("Console should be restored when its owner was killed", async () => {
+      const console = await open("/dev/tty0");
+      const set = async (request: number, value: number, type: number) =>
+        expect(await console.ioctl(request, Uint8Array.of(value, 0, 0, 0, 0, 0, 0, 0), 5, type)).toBe(0);
+      const modes = async () => {
+        const result = [new Uint8Array(4), new Uint8Array(4)];
+        await console.ioctl(KDGETMODE, result[0], 5, KEYBOARD_REQUEST);
+        await console.ioctl(KDGKBMODE, result[1], 5, KEYBOARD_REQUEST);
+        return result.map(([mode]) => mode);
+      };
+      const before = await modes();
+      await set(VT_SETMODE, 1, VT_REQUEST);
+      await set(KDSETMODE, 1, KEYBOARD_REQUEST);
+      await set(KDSKBMODE, 2, KEYBOARD_REQUEST);
+      framebufferDriver.onRefresh();
+      expect(await modes()).toEqual([1, 2]);
+      delete processes[5];
+      framebufferDriver.onRefresh();
+      expect(await modes()).toEqual(before);
     });
 
     test("Keyboard should send events", async () => {
