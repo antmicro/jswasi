@@ -355,9 +355,12 @@ export type SocketArgs = {
   sharedBuffer: SharedArrayBuffer;
   // `socket` and `pair` return new descriptors, `accept` a descriptor,
   // `take_fds` the number of received descriptors and the descriptors
+  // The packet sockets keep the boundaries of messages (SOCK_SEQPACKET)
   op:
     | "socket"
     | "pair"
+    | "packet_socket"
+    | "packet_pair"
     | "bind"
     | "listen"
     | "connect"
@@ -371,6 +374,15 @@ export type SocketArgs = {
   fds?: number[];
   // Directions for `shutdown`: 1 is reading, 2 is writing
   how?: number;
+};
+
+export type InotifyArgs = {
+  sharedBuffer: SharedArrayBuffer;
+  op: "init" | "add" | "remove";
+  fd?: number;
+  path?: string;
+  mask?: number;
+  watch?: number;
 };
 
 export type MknodArgs = {

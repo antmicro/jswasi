@@ -2,7 +2,6 @@ import * as constants from "../../../constants.js";
 import {
   AbstractDeviceDescriptor,
   Descriptor,
-  Fdflags,
   Filestat,
 } from "../../filesystem.js";
 import { EventType, PollEvent, SocketArgs, UserData } from "../../../types.js";
@@ -21,7 +20,8 @@ class Channel {
   // Descriptors that arrive with the byte at `position`
   private passed: { position: number; desc: Descriptor }[] = [];
 
-  constructor() {
+  // Packets keep their boundaries, one read returns (a part of) one packet
+  constructor(private hasPackets: boolean) {
     this.fifo = new vfs.Fifo({ ino: 0, mode: vfs.DEFAULT_FILE_PERM, uid: 0, gid: 0 });
     this.fifo.setMode(fifoMode.PIPE, true);
     this.fifo.reader = 1;
@@ -29,9 +29,10 @@ class Channel {
   }
 
   async read(len: number, pid?: number): Promise<ArrayBuffer | null> {
-    const buffer = await this.fifo.read(len, pid);
+    const size = this.hasPackets ? this.nextPacket || Infinity : len;
+    const buffer = await this.fifo.read(size, pid);
     this.consumed += buffer?.byteLength ?? 0;
-    return buffer;
+    return buffer?.byteLength > len ? buffer.slice(0, len) : buffer;
   }
 
   async write(buffer: ArrayBuffer, pid?: number): Promise<boolean | null> {
@@ -52,8 +53,13 @@ class Channel {
     return this.passed.splice(0, Math.min(count, max)).map(({ desc }) => desc);
   }
 
+  // Size of the first packet, or 0
+  private get nextPacket(): number {
+    return this.fifo.messages[0]?.byteLength ?? 0;
+  }
+
   get available(): number {
-    return this.fifo.buffered;
+    return this.hasPackets ? this.nextPacket : this.fifo.buffered;
   }
 
   get isReadable(): boolean {
@@ -94,15 +100,15 @@ class Channel {
 
 type Connection = { input: Channel; output: Channel };
 
-function createConnection(): [Connection, Connection] {
-  const a = new Channel();
-  const b = new Channel();
+function createConnection(hasPackets: boolean): [Connection, Connection] {
+  const a = new Channel(hasPackets);
+  const b = new Channel(hasPackets);
   return [{ input: a, output: b }, { input: b, output: a }];
 }
 
 type Accepted = { err: number; desc?: SocketDescriptor };
 
-// Unix domain socket of type SOCK_STREAM. Sockets with names are files, but
+// Unix domain socket of type SOCK_STREAM or SOCK_SEQPACKET. Sockets with names are files, but
 // the filesystem does not know that they are sockets.
 export class SocketDescriptor extends AbstractDeviceDescriptor {
   private static names: Record<string, SocketDescriptor> = {};
@@ -115,16 +121,19 @@ export class SocketDescriptor extends AbstractDeviceDescriptor {
   private acceptQueue: { pid: number; resolve: (result: Accepted) => void }[] = [];
   private pollQueue: { pid: number; resolve: () => void }[] = [];
 
-  constructor(flags: Fdflags = 0) {
-    super(flags, constants.WASI_RIGHTS_ALL, constants.WASI_RIGHTS_ALL);
-    this.fdstat.fs_filetype = constants.WASI_FILETYPE_SOCKET_STREAM;
+  constructor(private hasPackets: boolean = false) {
+    super(0, constants.WASI_RIGHTS_ALL, constants.WASI_RIGHTS_ALL);
+    // There is no file type for SOCK_SEQPACKET
+    this.fdstat.fs_filetype = hasPackets
+      ? constants.WASI_FILETYPE_SOCKET_DGRAM
+      : constants.WASI_FILETYPE_SOCKET_STREAM;
   }
 
-  static pair(): [SocketDescriptor, SocketDescriptor] {
+  static pair(hasPackets: boolean): [SocketDescriptor, SocketDescriptor] {
     const sockets: [SocketDescriptor, SocketDescriptor] = [
-      new SocketDescriptor(), new SocketDescriptor(),
+      new SocketDescriptor(hasPackets), new SocketDescriptor(hasPackets),
     ];
-    [sockets[0].connection, sockets[1].connection] = createConnection();
+    [sockets[0].connection, sockets[1].connection] = createConnection(hasPackets);
     return sockets;
   }
 
@@ -150,8 +159,9 @@ export class SocketDescriptor extends AbstractDeviceDescriptor {
     if (this.connection !== null) return constants.WASI_EISCONN;
     const listener = SocketDescriptor.names[path];
     if (!listener?.backlog) return constants.WASI_ECONNREFUSED;
+    if (listener.hasPackets !== this.hasPackets) return constants.WASI_EPROTOTYPE;
 
-    const [connection, peer] = createConnection();
+    const [connection, peer] = createConnection(this.hasPackets);
     this.connection = connection;
     const waiting = listener.acceptQueue.shift();
     if (waiting !== undefined) waiting.resolve(listener.createAccepted(peer));
@@ -163,7 +173,7 @@ export class SocketDescriptor extends AbstractDeviceDescriptor {
   }
 
   private createAccepted(connection: Connection): Accepted {
-    const desc = new SocketDescriptor();
+    const desc = new SocketDescriptor(this.hasPackets);
     desc.connection = connection;
     return { err: WASI_ESUCCESS, desc };
   }
@@ -203,7 +213,7 @@ export class SocketDescriptor extends AbstractDeviceDescriptor {
       err: WASI_ESUCCESS,
       filestat: {
         dev: 0n, ino: 0n, nlink: 1n, size: 0n, atim: 0n, mtim: 0n, ctim: 0n,
-        filetype: constants.WASI_FILETYPE_SOCKET_STREAM,
+        filetype: this.fdstat.fs_filetype,
       },
     };
   }
@@ -230,7 +240,7 @@ export class SocketDescriptor extends AbstractDeviceDescriptor {
     if (this.connection === null) return { err: constants.WASI_ENOTCONN, written: 0n };
     const { output } = this.connection;
     if (this.isNonblocking && output.freeSpace < buffer.byteLength) {
-      if (output.freeSpace === 0) return { err: WASI_EAGAIN, written: 0n };
+      if (output.freeSpace === 0 || this.hasPackets) return { err: WASI_EAGAIN, written: 0n };
       buffer = buffer.slice(0, output.freeSpace);
     }
 
@@ -306,10 +316,14 @@ export async function socketCall(
 ): Promise<{ err: number; result?: number[] }> {
   const fds: FdTable = processManager.processInfos[pid].fds;
 
-  if (args.op === "socket")
-    return { err: WASI_ESUCCESS, result: [fds.addFile(new SocketDescriptor())] };
-  if (args.op === "pair")
-    return { err: WASI_ESUCCESS, result: SocketDescriptor.pair().map((desc) => fds.addFile(desc)) };
+  const hasPackets = args.op === "packet_socket" || args.op === "packet_pair";
+  if (args.op === "socket" || args.op === "packet_socket")
+    return { err: WASI_ESUCCESS, result: [fds.addFile(new SocketDescriptor(hasPackets))] };
+  if (args.op === "pair" || args.op === "packet_pair")
+    return {
+      err: WASI_ESUCCESS,
+      result: SocketDescriptor.pair(hasPackets).map((desc) => fds.addFile(desc)),
+    };
 
   const desc = fds.getDesc(args.fd);
   if (desc === undefined) return { err: constants.WASI_EBADF };

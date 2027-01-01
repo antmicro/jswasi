@@ -58,6 +58,14 @@ function getParentId(info: ProcessInfo): number | null {
   }
 }
 
+// The program that runs instead of a process after exec has its own number. Only
+// the program is in the list, and both numbers lead to its directory.
+function getRunningProgram(pid: number): number {
+  while (processManager.processInfos[pid]?.execChild != null)
+    pid = processManager.processInfos[pid].execChild;
+  return pid;
+}
+
 // Names of filesystems accepted by mount
 const FILESYSTEM_TYPES: Record<string, string> = {
   VirtualFilesystem: "vfs",
@@ -210,6 +218,7 @@ abstract class AbstractProcDirectory implements ProcDirectory {
   }
 }
 
+// Programs for jswasi expect this format
 class MountinfoFile extends AbstractProcFile {
   read(): string {
     return (
@@ -220,19 +229,40 @@ class MountinfoFile extends AbstractProcFile {
   }
 }
 
-// The format of /proc/mounts in Linux, unlike in mountinfo
+const escapePath = (path: string) =>
+  path.replace(
+    /[ \t\n\\]/g,
+    (char) => `\\${char.charCodeAt(0).toString(8).padStart(3, "0")}`
+  );
+
+// The format of mountinfo in Linux, wasi_posix opens this file instead
+class LinuxMountinfoFile extends AbstractProcFile {
+  read(): string {
+    const mounts = Object.entries(processManager.filesystem.getMounts());
+    return mounts
+      .map(([mountPoint, fs], index) => {
+        const type = FILESYSTEM_TYPES[fs.fsname()] ?? fs.fsname();
+        // The longest path that contains the mount point is its parent
+        let parent = 0;
+        let length = 0;
+        mounts.forEach(([path], i) => {
+          const isParent = i !== index && (path === "/" || mountPoint.startsWith(`${path}/`));
+          if (isParent && path.length > length) [parent, length] = [i + 1, path.length];
+        });
+        const id = index + 1;
+        return `${id} ${parent} 0:${id} / ${escapePath(mountPoint)} rw - ${type} ${type} rw\n`;
+      })
+      .join("");
+  }
+}
+
+// The format of /proc/mounts in Linux
 class MountsFile extends AbstractProcFile {
   read(): string {
-    const escape = (path: string) =>
-      path.replace(
-        /[ \t\n\\]/g,
-        (char) => `\\${char.charCodeAt(0).toString(8).padStart(3, "0")}`
-      );
-
     return Object.entries(processManager.filesystem.getMounts())
       .map(([mountPoint, fs]) => {
         const type = FILESYSTEM_TYPES[fs.fsname()] ?? fs.fsname();
-        return `${type} ${escape(mountPoint)} ${type} rw 0 0\n`;
+        return `${type} ${escapePath(mountPoint)} ${type} rw 0 0\n`;
       })
       .join("");
   }
@@ -586,7 +616,7 @@ export class TopLevelDirectory extends AbstractProcDirectory {
       // Linux does not show lightweight processes when
       // listing the contents of /proc, even though they can be
       // entered and read
-      if (numPid === process.tgid)
+      if (numPid === process.tgid && process.execChild == null)
         nodes[pid.toString()] = new ProcessDirectory(numPid);
     }
 
@@ -606,7 +636,7 @@ export class TopLevelDirectory extends AbstractProcDirectory {
       if (processManager.processInfos[num] !== undefined) {
         return {
           err: constants.WASI_ESUCCESS,
-          node: new ProcessDirectory(num),
+          node: new ProcessDirectory(getRunningProgram(num)),
         };
       }
     }
@@ -737,6 +767,13 @@ class TaskDirectory extends AbstractProcDirectory implements ProcNode {
     new (pid: number) => ProcNode
   > {
     return TaskDirectory.specialNodes;
+  }
+
+  // It is not in the list, because Linux does not have this file
+  override getNode(name: string): { err: number; node?: ProcNode } {
+    if (name === "linux_mountinfo")
+      return { err: constants.WASI_ESUCCESS, node: new LinuxMountinfoFile() };
+    return super.getNode(name);
   }
 }
 

@@ -56,6 +56,30 @@ describe("Test Unix sockets", () => {
     expect(await write(b, "x")).toBe(WASI_EPIPE);
   });
 
+  test("Packets should keep their boundaries", async () => {
+    const [a, b] = (await call("packet_pair")).result;
+    await write(a, "first");
+    await write(a, "second");
+    await fds.getDesc(b).setFdstatFlags(constants.WASI_FDFLAG_NONBLOCK);
+    const { buffer } = await fds.getDesc(b).read(2, 0);
+    expect(new TextDecoder().decode(buffer)).toBe("fi");
+    expect(await read(b)).toBe("second");
+    expect((await fds.getDesc(b).read(1, 0)).err).toBe(WASI_EAGAIN);
+
+    const pending = read(a);
+    await write(b, "x".repeat(150));
+    expect((await pending).length).toBe(100);
+    await fds.getDesc(b).close();
+    expect(await read(a)).toBe("");
+  });
+
+  test("Sockets of different types should not connect", async () => {
+    const server = (await call("packet_socket")).result[0];
+    await call("bind", { fd: server, path });
+    await call("listen", { fd: server });
+    expect((await call("connect", { fd: await create(), path })).err).toBe(constants.WASI_EPROTOTYPE);
+  });
+
   test("Named socket should accept connections", async () => {
     const [server, client, other] = [await create(), await create(), await create()];
     expect((await call("connect", { fd: client, path })).err).toBe(constants.WASI_ENOENT);

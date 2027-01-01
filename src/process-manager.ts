@@ -2,6 +2,7 @@ import * as constants from "./constants.js";
 import { EventSource, EventSourceDescriptor } from "./devices.js";
 import { TopLevelFs } from "./filesystem/top-level-fs";
 import { Descriptor, Fdflags } from "./filesystem/filesystem";
+import { isWatched, notifyClosed } from "./filesystem/file-events.js";
 import { EventType } from "./types.js";
 import syscallCallback from "./syscalls.js";
 import {
@@ -50,6 +51,9 @@ export const DEFAULT_ENV = {
 
 export const WASM_EXECUTABLE_MAGICNUMBER = 0x6D736100; // \0asm
 
+// Number of entries in all tables for each descriptor
+const entryCounts = new WeakMap<Descriptor, number>();
+
 export class DescriptorEntry {
   desc: Descriptor;
   fdFlags: Fdflags;
@@ -60,6 +64,14 @@ export class DescriptorEntry {
     }
     this.desc = desc;
     this.fdFlags = desc.getFdstat().fs_flags;
+    entryCounts.set(desc, (entryCounts.get(desc) ?? 0) + 1);
+  }
+
+  async close(): Promise<number> {
+    const count = entryCounts.get(this.desc) - 1;
+    entryCounts.set(this.desc, count);
+    if (count === 0 && isWatched()) notifyClosed(this.desc);
+    return await this.desc.close();
   }
 }
 
@@ -147,7 +159,7 @@ export class FdTable {
       Object.values(this.fdt).map(async (fileDescriptor) => {
         if (fileDescriptor !== undefined) {
           if (fileDescriptor.desc !== undefined) {
-            fileDescriptor.desc.close();
+            fileDescriptor.close();
           } else {
             console.error("Descriptor entry has undefined descriptor!");
           }

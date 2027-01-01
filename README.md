@@ -147,6 +147,9 @@ This filesystem is rather limited and should not be used in the kernel configura
 Proc filesystem is now an read only interface to internal kernel structures used for managing processes.
 This filesystem doesn't support any configuration options.
 It is mounted on `/proc` by default and supports process directories and the `mountinfo` special file.
+Programs with `wasi_posix` open `linux_mountinfo` instead, which has the format of Linux.
+After `exec`, the list of processes has only the new program, but the old number also leads to its directory.
+Programs can watch files and directories with `inotify`.
 For now, it doesn't expose much information.
 More special files are going to be implemented soon.
 This filesystem is read-only and it's usage is rather limited and cannot be mounted manually.

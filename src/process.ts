@@ -56,6 +56,7 @@ import {
   POLL_EVENT_BUFSIZE,
   FdFdstatSetFlagsArgs,
   UmountArgs,
+  InotifyArgs,
   MknodArgs,
   SocketArgs,
   UnameArgs,
@@ -219,7 +220,8 @@ type WASIThreadsCallbacks = {
   "thread-spawn": (startArgs: ptr) => number;
 }
 
-const CPUTIME_START = utils.msToNs(performance.now());
+// The clocks for CPU time start here. They do not count the time in syscalls.
+let cpuTimeStart = performance.now();
 
 let started: boolean;
 let isTerminated = false;
@@ -356,6 +358,7 @@ function stopIfTerminated() {
 }
 
 function waitForKernel(lock: Int32Array) {
+  const start = performance.now();
   stopIfTerminated();
   if (framebufferMapping?.isMapped) {
     // The last changes have to be visible even if the program waits for a long
@@ -365,6 +368,7 @@ function waitForKernel(lock: Int32Array) {
       framebufferMapping.copy(memory.buffer);
   }
   Atomics.wait(lock, 0, -1);
+  cpuTimeStart += performance.now() - start;
   stopIfTerminated();
   sharedMemory?.afterSyscall();
   linker?.synchronize();
@@ -605,7 +609,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
 
     // Programs look at the time while they wait for a change
     sharedMemory?.duringComputation();
-    view.setBigUint64(time, utils.now(clockId, CPUTIME_START), true);
+    view.setBigUint64(time, utils.now(clockId, utils.msToNs(cpuTimeStart)), true);
     return constants.WASI_ESUCCESS;
   }
 
@@ -1866,6 +1870,20 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           outputSize: size,
         };
       }
+      case "inotify": {
+        const args: Omit<InotifyArgs, "sharedBuffer"> = JSON.parse(json);
+        if (isDebug()) workerConsoleLog(`inotify(${json})`);
+
+        const sharedBuffer = new SharedArrayBuffer(8);
+        const lck = new Int32Array(sharedBuffer, 0, 1);
+        lck[0] = -1;
+
+        sendToKernel(["inotify", { ...args, sharedBuffer } as InotifyArgs]);
+        waitForKernel(lck);
+
+        outputBuffer.set(new Uint8Array(sharedBuffer, 4, 4), 0);
+        return { exitStatus: Atomics.load(lck, 0), outputSize: 4 };
+      }
       case "mknod": {
         const {
           path,
@@ -1971,7 +1989,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
 
       default: {
         if (isDebug()) workerConsoleLog(`Special command ${command} not found.`);
-        throw Error(`Special command '${command} not found.`);
+        return { exitStatus: constants.WASI_ENOSYS, outputSize: 0 };
       }
     }
   }
@@ -2366,7 +2384,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           const remaining = utils.remainingTime(
             timeout,
             absolute,
-            utils.now(clockId, CPUTIME_START),
+            utils.now(clockId, utils.msToNs(cpuTimeStart)),
           );
 
           if (minRemaining > remaining) {

@@ -225,6 +225,42 @@ describe("Test proc tree", () => {
     expect(content).toBe("foo DummyFilesystem\n");
   });
 
+  test("Process should have mountinfo in the format of Linux", () => {
+    jest
+      .spyOn(processManager, "processInfos", "get")
+      .mockReturnValue(dummyProcessInfos(pid));
+    jest.spyOn(processManager, "filesystem", "get").mockReturnValue(topLevelFs);
+    const fs = new DummyFilesystem();
+    jest
+      .spyOn(topLevelFs, "getMounts")
+      // @ts-ignore
+      .mockReturnValue({ "/": fs, "/a b": fs, "/a b/c": fs, "/a": fs });
+
+    const directory = topLevelNode.getNode(String(pid)).node! as proc.ProcDirectory;
+    expect(Object.keys(directory.listNodes().nodes)).not.toContain("linux_mountinfo");
+    const { node } = directory.getNode("linux_mountinfo");
+    expect((node! as proc.ProcFile).read()).toBe(
+      "1 0 0:1 / / rw - DummyFilesystem DummyFilesystem rw\n" +
+        "2 1 0:2 / /a\\040b rw - DummyFilesystem DummyFilesystem rw\n" +
+        "3 2 0:3 / /a\\040b/c rw - DummyFilesystem DummyFilesystem rw\n" +
+        "4 1 0:4 / /a rw - DummyFilesystem DummyFilesystem rw\n"
+    );
+  });
+
+  test("Only the program that replaced a process should be in the list", () => {
+    const infos = { ...dummyProcessInfos(pid), ...dummyProcessInfos(pid + 1) };
+    infos[pid].execChild = pid + 1;
+    infos[pid + 1].cmd = "/usr/bin/new";
+    jest.spyOn(processManager, "processInfos", "get").mockReturnValue(infos);
+
+    const names = Object.keys(topLevelNode.listNodes().nodes);
+    expect(names).toContain(String(pid + 1));
+    expect(names).not.toContain(String(pid));
+
+    const directory = topLevelNode.getNode(String(pid)).node! as proc.ProcDirectory;
+    expect((directory.getNode("comm").node! as proc.ProcFile).read()).toBe("new\n");
+  });
+
   test("Reading invalid process directory should return proper error", () => {
     const wrongPid = 123;
 

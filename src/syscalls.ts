@@ -33,6 +33,7 @@ import {
   WaitpidArgs,
   SignalActionsArgs,
   TakeSignalsArgs,
+  InotifyArgs,
   SetTimerArgs,
   FdSyncArgs,
   FilestatSetSizeArgs,
@@ -64,6 +65,8 @@ import ProcessManager, { DEFAULT_WORK_DIR, DescriptorEntry, FdTable } from "./pr
 import { EventSource } from "./devices.js";
 import { TerminalDescriptor } from "./filesystem/virtual-filesystem/terminals/terminal-descriptor.js";
 import { socketCall } from "./filesystem/virtual-filesystem/devices/socket.js";
+import { FileEvent, inotifyCall, isWatched, notifyDescriptor } from "./filesystem/file-events.js";
+import { Descriptor, Fdflags, LookupFlags, OpenFlags, Rights } from "./filesystem/filesystem.js";
 import type { Library } from "./dynamic-linker.js";
 import { KernelLog, klogType, logLevel } from "./kernel-log.js";
 import {
@@ -112,10 +115,42 @@ const PROCESS_SYSCALLS = [
   "waitpid",
   "ioctl",
   "socket",
+  "inotify",
 ];
 
 // The process does not wait for a reply
 const MESSAGES = ["console", "log", "libraries"];
+
+// Open a file for a process and tell those that watch it
+async function openFile(
+  processManager: ProcessManager,
+  dir: Descriptor | undefined,
+  path: string,
+  lookupFlags: LookupFlags,
+  openFlags: OpenFlags,
+  fdFlags: Fdflags,
+  rights: Rights,
+  rightsInheriting: Rights,
+  processId: number
+): Promise<{ err: number; desc: Descriptor }> {
+  const { filesystem } = processManager;
+  const open = (oflags: OpenFlags, base: Rights, inheriting: Rights) =>
+    filesystem.openat(dir, path, lookupFlags, oflags, fdFlags, base, inheriting, processId);
+
+  if (!isWatched()) return await open(openFlags, rights, rightsInheriting);
+
+  const isNew =
+    (openFlags & constants.WASI_O_CREAT) !== 0 &&
+    (await open(0, 0n, 0n)).err === constants.WASI_ENOENT;
+  const result = await open(openFlags, rights, rightsInheriting);
+  if (result.err === constants.WASI_ESUCCESS) {
+    if (isNew) notifyDescriptor(result.desc, FileEvent.CREATE);
+    else if (openFlags & constants.WASI_O_TRUNC)
+      notifyDescriptor(result.desc, FileEvent.MODIFY);
+    notifyDescriptor(result.desc, FileEvent.OPEN);
+  }
+  return result;
+}
 
 export default async function syscallCallback(
   event: MessageEvent,
@@ -370,7 +405,9 @@ async function handleSyscall(
               }
             }
 
-            const { desc, err } = await processManager.filesystem.open(
+            const { desc, err } = await openFile(
+              processManager,
+              undefined,
               path,
               constants.WASI_LOOKUPFLAGS_SYMLINK_FOLLOW,
               openFlags,
@@ -386,10 +423,7 @@ async function handleSyscall(
               break;
             }
 
-            let oldDesc = fds.getDesc(fd_dst);
-            if (oldDesc !== undefined) {
-              oldDesc.close();
-            }
+            fds.getFdEntry(fd_dst)?.close();
             fds.setFd(fd_dst, new DescriptorEntry(desc));
 
             break;
@@ -398,10 +432,7 @@ async function handleSyscall(
           case constants.WASI_EXT_REDIRECT_TYPE_PIPEOUT:
           case constants.WASI_EXT_REDIRECT_TYPE_DUPLICATE: {
             if (fds.getDesc(redirect.fd_src) !== undefined) {
-              let desc_dst = fds.getDesc(fd_dst);
-              if (desc_dst !== undefined) {
-                desc_dst.close();
-              }
+              fds.getFdEntry(fd_dst)?.close();
               fds.duplicateFd(redirect.fd_src, fd_dst);
             } else {
               console.log(
@@ -412,9 +443,9 @@ async function handleSyscall(
             break;
           }
           case constants.WASI_EXT_REDIRECT_TYPE_CLOSE: {
-            let desc = fds.getDesc(fd_dst);
-            if (desc !== undefined) {
-              desc.close();
+            const entry = fds.getFdEntry(fd_dst);
+            if (entry !== undefined) {
+              entry.close();
               fds.freeFd(fd_dst);
             } else {
               console.log(
@@ -690,6 +721,7 @@ async function handleSyscall(
               : await desc.pwrite(writeBuffer.buffer, offset);
           err = __res.err;
           written[0] = Number(__res.written);
+          if (written[0] > 0) notifyDescriptor(desc, FileEvent.MODIFY);
         }
       } else {
         err = constants.WASI_EBADF;
@@ -724,10 +756,10 @@ async function handleSyscall(
           err = constants.WASI_EINVAL;
         } else {
           let res;
+          const desc = fds.getDesc(fd);
           if (offset !== undefined) {
-            res = await fds.getDesc(fd).pread(len, offset);
+            res = await desc.pread(len, offset);
           } else {
-            const desc = fds.getDesc(fd);
             res = await processManager.interruptible(
               processId,
               () => desc.read(len, processId),
@@ -737,6 +769,7 @@ async function handleSyscall(
           err = res.err;
           readBuf.set(new Uint8Array(res.buffer));
           readLen[0] = res.buffer.byteLength;
+          if (readLen[0] > 0) notifyDescriptor(desc, FileEvent.ACCESS);
         }
       }
       Atomics.store(lck, 0, err);
@@ -768,7 +801,8 @@ async function handleSyscall(
           )
         ) {
           let desc;
-          ({ err, desc } = await processManager.filesystem.openat(
+          ({ err, desc } = await openFile(
+            processManager,
             fds.getDesc(dirFd),
             path,
             lookupFlags,
@@ -799,7 +833,7 @@ async function handleSyscall(
       let err;
       const { fds } = processManager.processInfos[processId];
       if (fds.getDesc(fd) !== undefined) {
-        await fds.getDesc(fd).close();
+        await fds.getFdEntry(fd).close();
         fds.freeFd(fd);
         err = constants.WASI_ESUCCESS;
       } else {
@@ -1150,6 +1184,7 @@ async function handleSyscall(
               __mtim = msToNs(Date.now());
             }
             err = await desc.setFilestatTimes(__atim, __mtim);
+            if (err === constants.WASI_ESUCCESS) notifyDescriptor(desc, FileEvent.ATTRIB);
           } else {
             err = constants.WASI_EINVAL;
           }
@@ -1200,7 +1235,7 @@ async function handleSyscall(
       } else {
         if (dstEntry !== undefined) {
           // ignore close errors
-          await dstEntry.desc.close();
+          await dstEntry.close();
           fds.freeFd(newFd);
         }
         fds.duplicateFd(fd, newFd);
@@ -1430,7 +1465,10 @@ async function handleSyscall(
           (fs_rights_base & constants.WASI_RIGHT_FD_WRITE) === 0n
         )
           err = constants.WASI_EINVAL;
-        else err = await desc.truncate(size);
+        else {
+          err = await desc.truncate(size);
+          if (err === constants.WASI_ESUCCESS) notifyDescriptor(desc, FileEvent.MODIFY);
+        }
       }
 
       Atomics.store(lck, 0, err);
@@ -1681,6 +1719,16 @@ async function handleSyscall(
 
       // The process can be terminated while it waits
       new Int32Array(args.sharedBuffer, 4).set(result ?? []);
+      Atomics.store(lck, 0, err);
+      Atomics.notify(lck, 0);
+      break;
+    }
+    case "inotify": {
+      const args = data as InotifyArgs;
+      const lck = new Int32Array(args.sharedBuffer, 0, 1);
+      const { err, result } = await inotifyCall(processManager, processId, args);
+
+      new Int32Array(args.sharedBuffer, 4)[0] = result ?? -1;
       Atomics.store(lck, 0, err);
       Atomics.notify(lck, 0);
       break;

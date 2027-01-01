@@ -12,6 +12,7 @@ import {
 } from "./filesystem.js";
 import * as constants from "../constants.js";
 import { dirname, basename, realpath } from "../utils.js";
+import { FileEvent, notify, notifyMoved, notifyRemoved } from "./file-events.js";
 
 const SYMBOLIC_LINK_DEPTH_LIMIT = 40;
 
@@ -21,6 +22,10 @@ type DescInfo = {
   fs: Filesystem;
   path: string;
 };
+
+// Path of an entry in a directory, without symbolic links
+const entryPath = (directory: Descriptor, name: string) =>
+  `${directory.getPath() === "/" ? "" : directory.getPath()}/${name}`;
 
 const filesystemMap: Record<string, new () => Filesystem> = {
   fsa: FsaFilesystem,
@@ -249,7 +254,10 @@ export class TopLevelFs {
     );
 
     if (err !== constants.WASI_ESUCCESS) return err;
-    return await fs.mkdirat(__desc, basename(__path));
+    const result = await fs.mkdirat(__desc, basename(__path));
+    if (result === constants.WASI_ESUCCESS)
+      notify(entryPath(__desc, basename(__path)), FileEvent.CREATE, true);
+    return result;
   }
 
   // linkpath and linkdesc are in reverse order so that linkdesc can have default value
@@ -271,7 +279,10 @@ export class TopLevelFs {
       constants.WASI_LOOKUPFLAGS_SYMLINK_FOLLOW
     );
     if (err !== constants.WASI_ESUCCESS) return err;
-    return fs.symlinkat(target, desc, basename(linkpath));
+    const result = await fs.symlinkat(target, desc, basename(linkpath));
+    if (result === constants.WASI_ESUCCESS)
+      notify(entryPath(desc, basename(linkpath)), FileEvent.CREATE);
+    return result;
   }
 
   async mknodat(
@@ -290,7 +301,10 @@ export class TopLevelFs {
     if (err !== constants.WASI_ESUCCESS)
       return err;
 
-    return fs.mknodat(desc, basename(__path), dev, {});
+    const result = await fs.mknodat(desc, basename(__path), dev, {});
+    if (result === constants.WASI_ESUCCESS)
+      notify(entryPath(desc, basename(__path)), FileEvent.CREATE);
+    return result;
   }
 
   async removeEntry(
@@ -311,7 +325,10 @@ export class TopLevelFs {
     );
     if (err !== constants.WASI_ESUCCESS) return err;
     // TODO: this could potentially remove a mount point while it is still mounted
-    return await fs.unlinkat(__desc, basename(__path), is_dir);
+    const result = await fs.unlinkat(__desc, basename(__path), is_dir);
+    if (result === constants.WASI_ESUCCESS)
+      notifyRemoved(entryPath(__desc, basename(__path)), is_dir);
+    return result;
   }
 
   async move(
@@ -417,12 +434,19 @@ export class TopLevelFs {
         return constants.WASI_ENOTDIR;
       }
     }
-    return dinfo2.fs.renameat(
+    const result = await dinfo2.fs.renameat(
       dinfo1.desc,
       basename(__source),
       dinfo2.desc,
       basename(__target)
     );
+    if (result === constants.WASI_ESUCCESS)
+      notifyMoved(
+        entryPath(dinfo1.desc, basename(__source)),
+        entryPath(dinfo2.desc, basename(__target)),
+        filestat1.filetype === constants.WASI_FILETYPE_DIRECTORY
+      );
+    return result;
   }
 
   async addMount(
