@@ -1,3 +1,4 @@
+import { LAZY_FUNCTIONS, TABLE_FUNCTION_PARAMETERS } from "./lazy-functions.js";
 import { readLEB128 } from "./utils.js";
 
 // The program that has the C library. It is loaded first and starts the linker.
@@ -38,6 +39,8 @@ type LoadedLibrary = Library & {
   info: LibraryInfo;
   // Undefined until there is an instance
   exports?: WebAssembly.Exports;
+  // This thread did not need it until now, see `loadLater`
+  isWaiting?: boolean;
   symbols?: Symbols;
   // Libraries that it uses, only for the thread that opens it
   dependencies: Set<LoadedLibrary>;
@@ -103,9 +106,6 @@ const enum forkState {
   POSSIBLE,
   RETURNED,
 }
-
-// Number of parameters of functions in the table, see wasi-posix-cc
-const TABLE_FUNCTION_PARAMETERS = 32;
 
 const align = (value: number, alignment: number) =>
   Math.ceil(value / alignment) * alignment;
@@ -195,13 +195,19 @@ export class DynamicLinker {
   private base: LoadedLibrary;
   private table: WebAssembly.Table;
   private message = "";
+  // Instances of `lazyFunctions`, each one has a part of the table
+  private lazyInstances: WebAssembly.Instance[] = [];
+  // Libraries that `loadNow` loads
+  private loadedNow: LoadedLibrary[] | undefined;
 
   constructor(
     private memory: WebAssembly.Memory,
     private interpreter: WebAssembly.Module,
     private initialLibraries: Library[],
     // Called when the libraries of the process change
-    private onChange: (libraries: Library[]) => void
+    private onChange: (libraries: Library[]) => void,
+    // See lazy-functions.ts. Without it, threads load all libraries at the start.
+    private lazyFunctions?: WebAssembly.Module
   ) {}
 
   private get openedLibraries(): LoadedLibrary[] {
@@ -278,8 +284,80 @@ export class DynamicLinker {
   private loadInitial() {
     const initial = this.initialLibraries.filter(({ serial }) => serial === undefined);
     this.initialCount = initial.length;
-    for (const library of this.load(initial)) this.initializeTls(library);
+    for (const library of this.loadLater(initial)) this.initializeTls(library);
     this.synchronize();
+  }
+
+  // Most threads only use a small part of the libraries. Fill the table with
+  // functions that load a library when the thread calls one of its functions.
+  private loadLater(libraries: Library[]): LoadedLibrary[] {
+    if (this.lazyFunctions === undefined || libraries.some(({ links }) => !links))
+      return this.load(libraries);
+
+    const { length } = this.table;
+    const added = this.add(libraries);
+    for (const library of added) {
+      library.isWaiting = true;
+      this.fillLazily(library.tableBase, library.tableBase + library.info.tableSize);
+    }
+    // Another thread can give this one a function of a library that is not known here
+    const end = Math.max(...added.map(({ tableBase, info }) => tableBase + info.tableSize));
+    const spare = end + LAZY_FUNCTIONS - this.table.length;
+    if (spare > LAZY_FUNCTIONS / 2) this.table.grow(spare);
+    this.fillLazily(Math.max(length, end), this.table.length);
+    return added;
+  }
+
+  private fillLazily(start: number, end: number) {
+    for (let position = start; position < end; ) {
+      const index = Math.floor(position / LAZY_FUNCTIONS);
+      const first = index * LAZY_FUNCTIONS;
+      this.lazyInstances[index] ??= new WebAssembly.Instance(this.lazyFunctions, {
+        env: {
+          table: this.table,
+          load: (offset: number) => this.loadFunction(first + offset),
+        },
+      });
+      const count = Math.min(end, first + LAZY_FUNCTIONS) - position;
+      const fill = this.lazyInstances[index].exports["fill"] as Function;
+      fill(position, position - first, count);
+      position += count;
+    }
+  }
+
+  private loadFunction(position: number): number {
+    const lazy = this.table.get(position);
+    this.synchronize();
+    const library = this.libraries.find(
+      (library) =>
+        library !== undefined &&
+        position >= library.tableBase &&
+        position < library.tableBase + library.info.tableSize
+    );
+    if (library?.isWaiting) this.loadNow(library);
+    if (this.table.get(position) === lazy)
+      throw Error(`There is no function at the position ${position}`);
+    return position;
+  }
+
+  // Load a library and the ones that have functions which it calls
+  private loadNow(library: LoadedLibrary) {
+    const isFirst = this.loadedNow === undefined;
+    this.loadedNow ??= [];
+    library.isWaiting = false;
+    this.loadedNow.push(library);
+    this.instantiateLinked(library);
+    if (!isFirst) return;
+
+    const loaded = this.loadedNow;
+    this.loadedNow = undefined;
+    for (const library of loaded) this.initializeTls(library);
+  }
+
+  // Undefined while the library is loaded
+  private getExports(library: LoadedLibrary): WebAssembly.Exports | undefined {
+    if (library.isWaiting) this.loadNow(library);
+    return library.exports;
   }
 
   // Load and remove libraries that other threads have opened and closed. A thread
@@ -305,7 +383,7 @@ export class DynamicLinker {
               (fields) =>
                 this.libraries[fields[record.ID]]?.serial !== fields[record.SERIAL]
             )
-            .map((fields) => this.load([this.readRecord(fields)])[0]);
+            .map((fields) => this.loadLater([this.readRecord(fields)])[0]);
           return [removed, added];
         });
         for (const library of removed) this.freeTls(library);
@@ -529,7 +607,8 @@ export class DynamicLinker {
   // Remove the instance of this thread
   private remove({ id, tableBase, info }: LoadedLibrary) {
     const end = Math.min(tableBase + info.tableSize, this.table.length);
-    for (let i = tableBase; i < end; i++) this.table.set(i, null);
+    if (this.lazyFunctions) this.fillLazily(tableBase, end);
+    else for (let i = tableBase; i < end; i++) this.table.set(i, null);
     this.libraries[id] = undefined;
     this.openedSymbols = undefined;
   }
@@ -582,7 +661,7 @@ export class DynamicLinker {
       .sort((a, b) => a.start - b.start);
     for (const [index, { end }] of ranges.entries()) {
       const start = align(end, info.tableAlignment);
-      const next = ranges[index + 1]?.start ?? this.table.length;
+      const next = ranges[index + 1]?.start ?? Infinity;
       if (start + info.tableSize <= next) return start;
     }
     return undefined;
@@ -611,8 +690,8 @@ export class DynamicLinker {
     return address;
   }
 
-  // Make instances of libraries and connect them
-  private load(libraries: Library[]): LoadedLibrary[] {
+  // Add libraries to the list and make the table large enough
+  private add(libraries: Library[]): LoadedLibrary[] {
     const loaded = libraries.map<LoadedLibrary>((library) => ({
       ...library,
       info: getLibraryInfo(library.module),
@@ -629,6 +708,12 @@ export class DynamicLinker {
       if (library.id >= MAX_LIBRARIES) throw Error("too many libraries");
       this.libraries[library.id] = library;
     }
+    return loaded;
+  }
+
+  // Make instances of libraries and connect them
+  private load(libraries: Library[]): LoadedLibrary[] {
+    const loaded = this.add(libraries);
     try {
       const connect = loaded.map((library) =>
         library.links ? this.instantiateLinked(library) : this.instantiate(library)
@@ -714,7 +799,7 @@ export class DynamicLinker {
         const symbol = this.useSymbol(name, library);
         library.links[index] = this.getLink(name, symbol);
         env[name] =
-          symbol?.library.exports?.[symbol.name] ??
+          (symbol && this.getExports(symbol.library)?.[symbol.name]) ??
           (kind === "function" ? this.getLateFunction(name, library) : undefined);
       }
     });
@@ -750,10 +835,13 @@ export class DynamicLinker {
     const getImport = (name: string) => {
       const value = library.links[index++];
       if (name in env) return env[name];
-      const exports = this.libraries[value]?.exports;
       if (value === link.INTERPRETER) return this.base.exports[name];
       if (value === link.REPLACED) return this.base.exports[`__wrap_${name}`];
-      return exports?.[name] ?? this.getLateFunction(name, library);
+      const provider = this.libraries[value];
+      return (
+        (provider && this.getExports(provider)?.[name]) ??
+        this.getLateFunction(name, library)
+      );
     };
     const getAddress = () =>
       new WebAssembly.Global({ value: "i32", mutable: true }, library.links[index++]);
@@ -775,7 +863,7 @@ export class DynamicLinker {
         const symbol = this.findSymbol(name, library);
         if (symbol === undefined) throw Error(`undefined symbol: ${name}`);
         this.keepForLibrary(library, symbol.library);
-        found = symbol.library.exports[symbol.name] as Function;
+        found = this.getExports(symbol.library)[symbol.name] as Function;
       }
       return found(...args);
     };
@@ -836,6 +924,7 @@ export class DynamicLinker {
 
   private initializeTls(library: LoadedLibrary) {
     const { exports } = library;
+    if (library.isWaiting) return;
     const size = (exports["__tls_size"] as WebAssembly.Global)?.value;
     if (!size) return;
 
@@ -881,7 +970,7 @@ export class DynamicLinker {
 
   private getAddress({ library, name, position }: LibrarySymbol): number {
     if (position !== undefined) return library.tableBase + position;
-    return library.memoryBase + (library.exports[name] as WebAssembly.Global).value;
+    return library.memoryBase + (this.getExports(library)[name] as WebAssembly.Global).value;
   }
 
   private setGlobal({ exports }: LoadedLibrary, name: string, value: number) {

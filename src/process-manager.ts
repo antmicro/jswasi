@@ -21,6 +21,7 @@ import {
   Library,
   LIBRARY_PATHS,
 } from "./dynamic-linker.js";
+import { assembleLazyFunctions } from "./lazy-functions.js";
 import { KernelLog, logLevel } from "./kernel-log.js";
 import { SharedMemory } from "./shared-memory.js";
 import {
@@ -376,6 +377,8 @@ export default class ProcessManager {
     string,
     { size: bigint; mtim: bigint; program: Promise<Program> }
   > = {};
+  // For threads of programs with shared libraries, see lazy-functions.ts
+  private lazyFunctions: Promise<WebAssembly.Module> | undefined;
   // Workers that have already loaded the script and wait for a process
   private spareWorkers: Worker[] = [];
 
@@ -524,6 +527,7 @@ export default class ProcessManager {
     if (interpreter.program === undefined)
       return fail(INTERPRETER, interpreter.err);
 
+    this.lazyFunctions ??= WebAssembly.compile(assembleLazyFunctions());
     const paths = (env["LD_LIBRARY_PATH"] ?? "").split(":").filter(Boolean);
     const names = new Set<string>();
     const libraries: Library[] = [];
@@ -751,6 +755,7 @@ export default class ProcessManager {
     processMemory: WebAssembly.Memory,
     startArgsPtr: number,
   ): Promise<number> {
+    const lazyFunctions = await this.lazyFunctions;
     // A thread can start other threads, all of them belong to the process
     const process = this.processInfos[this.processInfos[processId]?.tgid];
 
@@ -802,6 +807,7 @@ export default class ProcessManager {
       this.sharedMemory.buffer,
       this.processInfos[id].waitState,
       process.libraries,
+      process.libraries && lazyFunctions,
     ]);
 
     return id;

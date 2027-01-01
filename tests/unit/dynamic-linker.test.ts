@@ -1,5 +1,6 @@
 import { describe, test, expect, beforeEach, jest } from "@jest/globals";
 import { DynamicLinker, getLibraryInfo, Library } from "../../src/dynamic-linker";
+import { assembleLazyFunctions, LAZY_FUNCTIONS } from "../../src/lazy-functions";
 
 // A small assembler
 const I32 = 0x7f;
@@ -122,8 +123,8 @@ describe("Test the dynamic linker", () => {
     libraries = changed;
   });
 
-  const open = (initial: Library[]) => {
-    const linker = new DynamicLinker(memory, INTERPRETER, initial, onChange);
+  const open = (initial: Library[], lazyFunctions?: WebAssembly.Module) => {
+    const linker = new DynamicLinker(memory, INTERPRETER, initial, onChange, lazyFunctions);
     const instance = new WebAssembly.Instance(INTERPRETER, { env: { memory } });
     linker.attach(instance);
     const table = instance.exports.__indirect_function_table as WebAssembly.Table;
@@ -226,6 +227,65 @@ describe("Test the dynamic linker", () => {
     // Constructors run one time
     const data = symbol(first.imports, "data") / 4;
     expect(new Int32Array(memory.buffer)[data]).toBe(2);
+  });
+
+  test("Thread should load a library when it calls a function in it", () => {
+    const named = (name: string, bytes: Uint8Array) => ({ ...program(bytes), name });
+    const first = open([
+      named("libone.so", library("one", "base")),
+      named("libtwo.so", library("two", "one")),
+      named("libthree.so", library("three", "base")),
+      program(library("four", "two")),
+    ]);
+    first.imports.start(1, 0);
+
+    // The functions in these libraries have no parameters
+    const lazyFunctions = new WebAssembly.Module(
+      assembleLazyFunctions(LAZY_FUNCTIONS, 0, I32)
+    );
+    const { Instance } = WebAssembly;
+    const create = jest
+      .spyOn(WebAssembly, "Instance")
+      .mockImplementation((module, imports) => new Instance(module, imports));
+    const loaded = () => {
+      const modules = create.mock.calls.map(([module]) => module);
+      return libraries.filter(({ module }) => modules.includes(module)).map(({ name }) => name);
+    };
+    try {
+      const thread = open(libraries, lazyFunctions);
+      thread.linker.startThread(0, 0);
+      expect(loaded()).toEqual([]);
+
+      const pointer = symbol(first.imports, "call_two");
+      const lazy = thread.table.get(pointer);
+      expect(lazy()).toBe(40);
+      expect(loaded()).toEqual(["libone.so", "libtwo.so"]);
+      expect(thread.table.get(pointer)).not.toBe(lazy);
+      expect(thread.table.get(pointer)()).toBe(40);
+
+      // A library that the first thread opens
+      const handle = dlopen(first.imports, "libfive.so", library("five", "three"));
+      const five = symbol(first.imports, "call_five", handle);
+      const data = symbol(first.imports, "data");
+      create.mockClear();
+      // The thread does not know it yet
+      expect(thread.table.get(five)()).toBe(40);
+      // A new module for this thread is not in the list
+      expect(loaded()).toEqual(["libthree.so"]);
+
+      // dlopen in this thread, and the address of a variable
+      const other = dlopen(thread.imports, "libsix.so", library("six", "four"));
+      expect(loaded()).toEqual([
+        "libthree.so", "program", "libfive.so", "libsix.so",
+      ]);
+      expect(thread.table.get(symbol(thread.imports, "call_six", other))()).toBe(40);
+      expect(symbol(thread.imports, "data")).toBe(data);
+
+      // The function of a closed library
+      expect(() => thread.table.get(thread.table.length - 1)()).toThrow("no function");
+    } finally {
+      create.mockRestore();
+    }
   });
 
   test("Errors of dlopen should be reported", () => {

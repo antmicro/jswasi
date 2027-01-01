@@ -242,6 +242,7 @@ let waitState: Int32Array | undefined = undefined;
 // Undefined if the program has no shared libraries
 let libraries: Library[] | undefined = undefined;
 let linker: DynamicLinker | undefined = undefined;
+let lazyFunctions: WebAssembly.Module | undefined = undefined;
 // Set in a child created by fork: a copy of the memory of the parent and the
 // argument of wasi_fork_start
 let forkState: { memory: ArrayBuffer; arg: number } | undefined = undefined;
@@ -263,7 +264,7 @@ onmessage = async (e) => {
       }
     } else if (e.data[0] === "start_thread") {
       started = true;
-      [, mod, myself, memory, threadStartArgs, env, memoryInfo, signalState, framebuffer, segments, waitState, libraries] = e.data;
+      [, mod, myself, memory, threadStartArgs, env, memoryInfo, signalState, framebuffer, segments, waitState, libraries, lazyFunctions] = e.data;
       openFramebuffer(framebuffer);
       openSharedMemory(segments);
       await start_wasm();
@@ -2679,7 +2680,7 @@ function openLinker(module: WebAssembly.Module, moduleImports: WASIModuleImports
   linker = new DynamicLinker(memory, module, libraries, (changed) => {
     libraries = changed;
     sendToKernel(["libraries", changed]);
-  });
+  }, lazyFunctions);
   moduleImports.jswasi_dl = linker.imports;
 }
 
