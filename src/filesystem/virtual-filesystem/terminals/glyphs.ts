@@ -71,7 +71,7 @@ export class Glyphs {
   constructor() {
     this.context = new OffscreenCanvas(CELL_WIDTH * 2, CELL_HEIGHT).getContext("2d", {
       willReadFrequently: true,
-    });
+    }) as OffscreenCanvasRenderingContext2D;
     // The largest size that fits in a cell
     let size = CELL_HEIGHT;
     let metrics: TextMetrics;

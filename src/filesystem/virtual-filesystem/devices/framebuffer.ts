@@ -121,7 +121,7 @@ export class Framebuffer {
 
     this.scaler = undefined;
     if (width !== this.canvas.width || height !== this.canvas.height) {
-      this.scaler = new OffscreenCanvas(width, height).getContext("2d");
+      this.scaler = new OffscreenCanvas(width, height).getContext("2d") as Context;
       this.context.imageSmoothingEnabled = false;
       this.context.fillRect(0, 0, this.canvas.width, this.canvas.height);
     }
