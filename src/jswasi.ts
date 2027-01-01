@@ -1,6 +1,7 @@
 import * as constants from "./constants.js";
 import ProcessManager, { DescriptorEntry } from "./process-manager.js";
 import { FdTable, DEFAULT_ENV, DEFAULT_WORK_DIR } from "./process-manager.js";
+import { Descriptor } from "./filesystem/filesystem.js";
 import { TopLevelFs } from "./filesystem/top-level-fs.js";
 import { createDeviceFilesystem, DeviceFilesystem } from "./filesystem/virtual-filesystem/devices/device-filesystem.js";
 import { ProcFilesystem } from "./filesystem/proc-filesystem/proc-filesystem.js";
@@ -380,11 +381,17 @@ export class Jswasi {
       );
     }
 
-    const writeFile = async (name: string, blob: Blob): Promise<number> => {
+    // Dates in the archive are in seconds, and can be missing
+    const setTime = async (desc: Descriptor, mtime: number): Promise<number> => {
+      if (!Number.isFinite(mtime)) return constants.WASI_ESUCCESS;
+      const time = BigInt(Math.floor(mtime)) * 1_000_000_000n;
+      return desc.setFilestatTimes(time, time);
+    };
+    const writeFile = async (name: string, blob: Blob, mtime: number): Promise<number> => {
       const { err, desc } = await fs.open(name, 0, constants.WASI_O_CREAT);
       if (err !== constants.WASI_ESUCCESS) return err;
       const { err: writeErr } = await desc.write(await blob.arrayBuffer());
-      return writeErr || (await desc.close());
+      return writeErr || (await setTime(desc, mtime)) || (await desc.close());
     };
 
     // Files do not depend on each other, only on directories and links
@@ -404,7 +411,7 @@ export class Jswasi {
         case TAR_FILETYPE.FILE:
           if (writes.size >= MAX_PARALLEL_WRITES || writes.has(entry.name))
             err = await finishWrites();
-          writes.set(entry.name, writeFile(entry.name, entry.blob));
+          writes.set(entry.name, writeFile(entry.name, entry.blob, entry.mtime));
           break;
         case TAR_FILETYPE.DIRECTORY:
           err = await fs.createDir(entry.name);
@@ -419,6 +426,13 @@ export class Jswasi {
     }
     const err = await finishWrites();
     if (err !== constants.WASI_ESUCCESS) return err;
+
+    // New files change the date of a directory
+    for (const { type, name, mtime } of untared) {
+      if (type !== TAR_FILETYPE.DIRECTORY) continue;
+      const { err, desc } = await fs.open(name);
+      if (err === constants.WASI_ESUCCESS) await setTime(desc, mtime);
+    }
     printProgress(untared.length, true);
     if (print) print("\r\n");
     return constants.WASI_ESUCCESS;
