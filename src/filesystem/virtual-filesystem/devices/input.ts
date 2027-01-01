@@ -410,7 +410,8 @@ class MiceDescriptor extends InputDescriptor {
     buffer: ArrayBuffer
   ): Promise<{ err: number; written: bigint }> {
     for (const byte of new Uint8Array(buffer)) {
-      this.answer.push(ps2.ACK);
+      // Like in Linux, an answer that was not read is lost
+      this.answer = [ps2.ACK];
       if (this.isRateNext) {
         this.isRateNext = false;
         this.rates = [...this.rates, byte].slice(-3);

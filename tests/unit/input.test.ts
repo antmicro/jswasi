@@ -156,7 +156,7 @@ describe("Test input devices", () => {
     test("PS/2 mouse should turn on its wheel", async () => {
       const mice = await open("/dev/input/mice");
       await mice.write(Uint8Array.of(0xf3, 200, 0xf3, 100, 0xf3, 80, 0xf2).buffer);
-      expect(await bytes(mice)).toEqual([...Array(7).fill(0xfa), 3]);
+      expect(await bytes(mice)).toEqual([0xfa, 3]);
     });
 
     test("Console should have text and raw modes", async () => {

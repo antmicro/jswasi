@@ -489,6 +489,9 @@ class VirtualFilesystemFileDescriptor
 
   async write(buffer: ArrayBuffer): Promise<{ err: number; written: bigint }> {
     try {
+      // Another descriptor can also append to the file
+      if (this.fdstat.fs_flags & constants.WASI_FDFLAG_APPEND)
+        this.cursor = this.desc._iNode._data.byteLength;
       const written = await this.desc._iNode.write(buffer, this.cursor);
       this.cursor += written;
       this.setModified();

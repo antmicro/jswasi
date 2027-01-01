@@ -130,6 +130,18 @@ describe("Test VirtualFilesystem Descriptor I/O", () => {
     await desc.close();
   });
 
+  test("Several descriptors should append to the end", async () => {
+    const append = async () =>
+      (await fs.open("/log", 0, constants.WASI_O_CREAT, 0n, 0n, constants.WASI_FDFLAG_APPEND, 0)).desc;
+    const encode = (text: string) => new TextEncoder().encode(text).buffer as ArrayBuffer;
+    const first = await append();
+    const second = await append();
+    await first.write(encode("ab"));
+    await second.write(encode("cd"));
+    await first.write(encode("e"));
+    expect((await first.read_str()).content).toBe("abcde");
+  });
+
   test("read_str and arrayBuffer should return complete content", async () => {
     const openRes = await fs.open(
       "test_str.txt",

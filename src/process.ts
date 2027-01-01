@@ -328,7 +328,8 @@ function waitForKernel(lock: Int32Array) {
 function doExit(exitCode: number) {
   if (isTerminated) return;
   if (isDebug()) workerConsoleLog("calling close()");
-  framebufferMapping?.copy(memory.buffer);
+  // There is no memory if the program could not start
+  if (memory !== undefined) framebufferMapping?.copy(memory.buffer);
   sendToKernel(["proc_exit", exitCode]);
   // eslint-disable-next-line no-restricted-globals
   self.close();
