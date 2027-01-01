@@ -88,6 +88,14 @@ An example of such configuration file is avaliable in `src/assets/config.json` i
 If the `config` parameter is not given to the `init` function, the configuration is read from the `fsa0/config.json` file in the device filesystem.
 If no such file is in this location, the default configuration from `dist/resources/config.json` is going to be saved there.
 
+## Shared memory
+
+Programs can use segments of System V shared memory (`shmget`, `shmat`), up to 128 MB in total.
+An attached segment is a copy, because WebAssembly can not map other memory.
+The kernel writes its changes to the segment when a process writes to a descriptor, sends a signal, starts a process or ends.
+It reads changes of other processes after each syscall.
+Shared memory needs a browser with a growable `SharedArrayBuffer`. Without it, `shmget` returns `ENOSYS`.
+
 ## Filesystems
 
 ### Virtual filesystem

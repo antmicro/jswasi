@@ -15,6 +15,7 @@ import {
   getWasmImportedMemoryInfo,
   ModuleMemoryInfo,
 } from "./memory-import.js";
+import { SharedMemory } from "./shared-memory.js";
 import { MAX_TIMER_DELAY, basename } from "./utils.js";
 
 export const DEFAULT_WORK_DIR = "/home/ant";
@@ -342,6 +343,8 @@ export class ProcessInfo {
 const DEFAULT_TOTAL_MEMORY = 2 ** 32;
 
 export default class ProcessManager {
+  public readonly sharedMemory = new SharedMemory();
+
   public nextProcessId = 0;
   // The process that can't be killed by accident and takes over orphans
   public initPid = 0;
@@ -580,6 +583,7 @@ export default class ProcessManager {
         program.memoryInfo,
         this.processInfos[id].signalState,
         this.framebufferMemory,
+        this.sharedMemory.buffer,
       ]);
     }
 
@@ -628,6 +632,7 @@ export default class ProcessManager {
     child.memoryInfo = parent.memoryInfo;
     this.processInfos[id] = child;
     parent.children.push(id);
+    this.sharedMemory.inherit(parentId, id);
 
     worker.onmessage = (event) => this.syscallCallback(event, this);
     child.leaveSyscall();
@@ -643,6 +648,8 @@ export default class ProcessManager {
         this.framebufferMemory,
         memory,
         arg,
+        this.sharedMemory.buffer,
+        this.sharedMemory.attachmentsOf(id),
       ],
       [memory]
     );
@@ -702,6 +709,7 @@ export default class ProcessManager {
       process.memoryInfo,
       process.signalState,
       this.framebufferMemory,
+      this.sharedMemory.buffer,
     ]);
 
     return id;
@@ -1247,6 +1255,7 @@ export default class ProcessManager {
     // close/flush all opened files to make sure written contents are saved to persistent storage
     if (process.id === process.tgid)
       this.processInfos[id].fds.tearDown();
+    this.sharedMemory.detachAll(id);
 
     if (process.parentId !== null && this.processInfos[process.parentId] !== undefined) {
       const parent = this.processInfos[process.parentId];

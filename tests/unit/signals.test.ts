@@ -547,7 +547,7 @@ describe("Test fork", () => {
     expect(messages).toHaveLength(1);
     expect(messages[0][0]).toBe("start_fork");
     expect(messages[0][1]).toBeInstanceOf(WebAssembly.Module);
-    expect(messages[0][messages[0].length - 1]).toBe(123);
+    expect(messages[0]).toContain(123);
 
     child.cwd = "/";
     child.env["A"] = "2";

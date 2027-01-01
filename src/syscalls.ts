@@ -38,6 +38,10 @@ import {
   FilestatSetSizeArgs,
   SetpgidArgs,
   SetsidArgs,
+  ShmatArgs,
+  ShmctlArgs,
+  ShmdtArgs,
+  ShmgetArgs,
   ForkArgs,
   GetpgidArgs,
   IoctlArgs,
@@ -87,6 +91,10 @@ const PROCESS_SYSCALLS = [
   "setpgid",
   "fork",
   "setsid",
+  "shmget",
+  "shmctl",
+  "shmat",
+  "shmdt",
   "getpgid",
   "signal_actions",
   "take_signals",
@@ -441,6 +449,7 @@ async function handleSyscall(
           replaced.execChild = child.id;
           replaced.fds.tearDown();
           replaced.fds = new FdTable([]);
+          processManager.sharedMemory.detachAll(processId);
           // The memory of the process is not needed anymore
           replaced.stopWorker();
           processManager.terminateThreads(replaced);
@@ -1400,6 +1409,48 @@ async function handleSyscall(
 
       pid[0] = processManager.forkProcess(processId, memory, arg);
       Atomics.store(lck, 0, constants.WASI_ESUCCESS);
+      Atomics.notify(lck, 0);
+      break;
+    }
+    case "shmget": {
+      const { sharedBuffer, key, size, flags } = data as ShmgetArgs;
+      const lck = new Int32Array(sharedBuffer, 0, 2);
+      const { err, id = 0 } = processManager.sharedMemory.get(key, size, flags, processId);
+      lck[1] = id;
+      Atomics.store(lck, 0, err);
+      Atomics.notify(lck, 0);
+      break;
+    }
+    case "shmctl": {
+      const { sharedBuffer, id, isRemoval } = data as ShmctlArgs;
+      const lck = new Int32Array(sharedBuffer);
+      const { sharedMemory } = processManager;
+      const { err, fields = [] } = isRemoval
+        ? { err: sharedMemory.remove(id) }
+        : sharedMemory.status(id);
+      lck.set(fields, 1);
+      Atomics.store(lck, 0, err);
+      Atomics.notify(lck, 0);
+      break;
+    }
+    case "shmat": {
+      const { sharedBuffer, id, address, isReadOnly } = data as ShmatArgs;
+      const lck = new Int32Array(sharedBuffer);
+      const { err, attachment } = processManager.sharedMemory.attach(
+        processId,
+        id,
+        address,
+        isReadOnly
+      );
+      if (attachment !== undefined) lck.set([attachment.offset, attachment.size], 1);
+      Atomics.store(lck, 0, err);
+      Atomics.notify(lck, 0);
+      break;
+    }
+    case "shmdt": {
+      const { sharedBuffer, address } = data as ShmdtArgs;
+      const lck = new Int32Array(sharedBuffer, 0, 1);
+      Atomics.store(lck, 0, processManager.sharedMemory.detach(processId, address));
       Atomics.notify(lck, 0);
       break;
     }

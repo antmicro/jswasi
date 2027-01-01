@@ -256,6 +256,31 @@ export type ForkArgs = {
   arg: number;
 };
 
+export type ShmgetArgs = {
+  sharedBuffer: SharedArrayBuffer;
+  key: number;
+  size: number;
+  flags: number;
+};
+
+export type ShmctlArgs = {
+  sharedBuffer: SharedArrayBuffer;
+  id: number;
+  isRemoval: boolean;
+};
+
+export type ShmatArgs = {
+  sharedBuffer: SharedArrayBuffer;
+  id: number;
+  address: number;
+  isReadOnly: boolean;
+};
+
+export type ShmdtArgs = {
+  sharedBuffer: SharedArrayBuffer;
+  address: number;
+};
+
 export type SetsidArgs = {
   sharedBuffer: SharedArrayBuffer;
 };

@@ -156,6 +156,11 @@ export const SIGNAL_STATE_SIZE = 7;
 export const FRAMEBUFFER_CHANGES = 0; // increases with each change of pixels
 export const FRAMEBUFFER_HEADER_SIZE = 64; // in bytes
 
+// The header of a segment of shared memory has a number that increases with each
+// change
+export const SHARED_MEMORY_HEADER_SIZE = 64; // in bytes
+export const SHARED_MEMORY_REMOVED = 0o1000; // SHM_DEST in Linux
+
 export const WASM_PAGE_SIZE = 65536;
 
 export const WASI_FILETYPE_UNKNOWN = 0;

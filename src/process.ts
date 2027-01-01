@@ -61,6 +61,8 @@ import {
   StatfsArgs,
   ThreadSpawnArgs,
 } from "./types.js";
+import { SharedMemoryMappings } from "./shared-memory-mapping.js";
+import type { Attachment } from "./shared-memory.js";
 import { FramebufferMapping } from "./framebuffer-mapping.js";
 import { ModuleMemoryInfo } from "./memory-import.js";
 
@@ -229,6 +231,9 @@ let signalState: Int32Array | undefined = undefined;
 let instance: WebAssembly.Instance | undefined = undefined;
 // Undefined if there is no framebuffer
 let framebufferMapping: FramebufferMapping | undefined = undefined;
+// Undefined if the browser does not support it
+let sharedMemory: SharedMemoryMappings | undefined = undefined;
+let inheritedAttachments: Attachment[] = [];
 // Set in a child created by fork: a copy of the memory of the parent and the
 // argument of wasi_fork_start
 let forkState: { memory: ArrayBuffer; arg: number } | undefined = undefined;
@@ -236,10 +241,12 @@ let forkState: { memory: ArrayBuffer; arg: number } | undefined = undefined;
 onmessage = async (e) => {
   if (!started) {
     let framebuffer: SharedArrayBuffer | undefined;
+    let segments: SharedArrayBuffer | undefined;
     if (e.data[0] === "start") {
       started = true;
-      [, mod, myself, programArgs, env, memoryInfo, signalState, framebuffer] = e.data;
+      [, mod, myself, programArgs, env, memoryInfo, signalState, framebuffer, segments] = e.data;
       openFramebuffer(framebuffer);
+      openSharedMemory(segments);
 
       try {
         await start_wasm();
@@ -248,14 +255,16 @@ onmessage = async (e) => {
       }
     } else if (e.data[0] === "start_thread") {
       started = true;
-      [, mod, myself, memory, threadStartArgs, env, memoryInfo, signalState, framebuffer] = e.data;
+      [, mod, myself, memory, threadStartArgs, env, memoryInfo, signalState, framebuffer, segments] = e.data;
       openFramebuffer(framebuffer);
+      openSharedMemory(segments);
       await start_wasm();
     } else if (e.data[0] === "start_fork") {
       started = true;
       let parentMemory, arg;
-      [, mod, myself, programArgs, env, memoryInfo, signalState, framebuffer, parentMemory, arg] = e.data;
+      [, mod, myself, programArgs, env, memoryInfo, signalState, framebuffer, parentMemory, arg, segments, inheritedAttachments] = e.data;
       openFramebuffer(framebuffer);
+      openSharedMemory(segments);
       forkState = { memory: parentMemory, arg };
       await start_wasm();
     }
@@ -267,8 +276,18 @@ function openFramebuffer(buffer: SharedArrayBuffer | undefined) {
     framebufferMapping = new FramebufferMapping(buffer, signalState);
 }
 
+function openSharedMemory(buffer: SharedArrayBuffer | undefined) {
+  if (buffer !== undefined)
+    sharedMemory = new SharedMemoryMappings(buffer, () => memory.buffer);
+}
+
+function attachInherited() {
+  for (const attachment of inheritedAttachments) sharedMemory?.attach(attachment, true);
+}
+
 // TODO: add class for msg sent to kernel
 function sendToKernel(msg: any, transfer: Transferable[] = []) {
+  sharedMemory?.beforeSyscall(msg[0]);
   if (signalState !== undefined && memory !== undefined)
     Atomics.store(
       signalState,
@@ -323,6 +342,7 @@ function waitForKernel(lock: Int32Array) {
   }
   Atomics.wait(lock, 0, -1);
   stopIfTerminated();
+  sharedMemory?.afterSyscall();
 }
 
 function doExit(exitCode: number) {
@@ -334,6 +354,9 @@ function doExit(exitCode: number) {
   // eslint-disable-next-line no-restricted-globals
   self.close();
 }
+
+// The longest result has 9 numbers, see `shmctl` in the kernel
+const SHARED_MEMORY_RESULT_SIZE = 9 * 4;
 
 const whenceMap: Record<number, number> = {
   0: constants.WASI_WHENCE_CUR,
@@ -555,6 +578,8 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     if (isDebug()) workerConsoleLog(`clock_time_get(${clockId}, ${precision}, ${time})`);
     const view = new DataView(memory.buffer);
 
+    // Programs look at the time while they wait for a change
+    sharedMemory?.duringComputation();
     view.setBigUint64(time, utils.now(clockId, CPUTIME_START), true);
     return constants.WASI_ESUCCESS;
   }
@@ -1461,6 +1486,37 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
           outputSize: 0,
         };
       }
+      case "shmget":
+      case "shmctl":
+      case "shmat":
+      case "shmdt": {
+        const args = JSON.parse(json);
+        // Only the thread that attached a segment can detach it
+        if (command === "shmdt" && !sharedMemory?.isAttached(args.address))
+          return { exitStatus: constants.WASI_EINVAL, outputSize: 0 };
+
+        const sharedBuffer = new SharedArrayBuffer(4 + SHARED_MEMORY_RESULT_SIZE);
+        const lck = new Int32Array(sharedBuffer, 0, 1);
+        lck[0] = -1;
+
+        if (isDebug()) workerConsoleLog(`${command}(${json})`);
+
+        sendToKernel([command, { sharedBuffer, ...args }]);
+        waitForKernel(lck);
+
+        const exitStatus = Atomics.load(lck, 0);
+        if (exitStatus !== constants.WASI_ESUCCESS) return { exitStatus, outputSize: 0 };
+
+        if (command === "shmat") {
+          const [offset, size] = new Int32Array(sharedBuffer, 4, 2);
+          const { address, isReadOnly } = args;
+          sharedMemory.attach({ address, offset, size, isReadOnly });
+        } else if (command === "shmdt") sharedMemory.detach(args.address);
+
+        const outputSize = Math.min(outputBuffer.byteLength, SHARED_MEMORY_RESULT_SIZE);
+        outputBuffer.set(new Uint8Array(sharedBuffer, 4, outputSize), 0);
+        return { exitStatus, outputSize };
+      }
       case "framebuffer_map":
       case "framebuffer_unmap":
       case "framebuffer_copy": {
@@ -2024,6 +2080,7 @@ function WASI(snapshot0: boolean = false): WASICallbacks {
     }
     if (framebufferMapping?.isMapped && framebufferMapping.remainingTime <= 0)
       framebufferMapping.copy(memory.buffer);
+    sharedMemory?.duringComputation();
 
     // It has to be fast, so there is no debug message
     return constants.WASI_ESUCCESS;
@@ -2649,6 +2706,7 @@ async function importWasmModule(
       }
 
       framebufferMapping?.inherit(memory.buffer);
+      attachInherited();
       // @ts-ignore
       instance.exports["wasi_fork_start"](myself, arg);
       doExit(0);
