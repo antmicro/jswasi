@@ -13,6 +13,10 @@ export type Library = {
   // A number for each import, so other threads do not search the symbols: the
   // address for imports of addresses, or the index of the library or a `link`
   links?: Int32Array;
+  // Position in the list of libraries. A new library can get the one of a closed
+  // library, but not its serial number. Undefined if `dlopen` did not open it.
+  id?: number;
+  serial?: number;
 };
 
 const enum link {
@@ -35,25 +39,73 @@ type LoadedLibrary = Library & {
   // Undefined until there is an instance
   exports?: WebAssembly.Exports;
   symbols?: Symbols;
+  // Libraries that it uses, only for the thread that opens it
+  dependencies: Set<LoadedLibrary>;
 };
 
 // `position` is that of a function in the function table of the library
 type LibrarySymbol = { library: LoadedLibrary; name: string; position?: number };
 type Symbols = Map<string, LibrarySymbol>;
 
-// Fields of a record of `dlopen`, which other threads read: addresses of the next
-// record, the file and the name, and where the library is
+// Numbers that all threads use: how often the libraries have changed, the first
+// record of a library, a lock for both, and the last serial number
+const enum state {
+  CHANGES,
+  FIRST,
+  LOCK,
+  SERIAL,
+  SIZE,
+}
+
+// A library that was opened by `dlopen`: the address of the next record, the file,
+// the name, where the library is, and who needs it
 const enum record {
   NEXT,
   DATA,
   DATA_SIZE,
   NAME,
   MEMORY_BASE,
+  MEMORY_SIZE,
   TABLE_BASE,
+  TABLE_SIZE,
   LINKS,
   LINKS_COUNT,
+  ID,
+  SERIAL,
+  // Number of calls of `dlopen` without `dlclose`
+  USERS,
+  // Can not be closed
+  IS_PERMANENT,
+  // A bit for each library that this one needs
+  DEPENDENCIES,
+  SIZE = DEPENDENCIES + 8,
+}
+
+// See `tls` in dl.c of wasi_posix
+const MAX_LIBRARIES = 256;
+
+// The saved stack of a process that forks, see `__dl_fork` in dl.c of wasi_posix
+const enum fork {
+  // Part of the buffer that Asyncify can use
+  BUFFER,
+  BUFFER_END,
+  STACK_POINTER,
+  // Arguments of the main function, or a function of wasi_posix_fork
+  ARGUMENT_COUNT,
+  ARGUMENTS,
+  CHILD,
+  CHILD_ARGUMENT,
   SIZE,
 }
+
+const enum forkState {
+  IMPOSSIBLE,
+  POSSIBLE,
+  RETURNED,
+}
+
+// Number of parameters of functions in the table, see wasi-posix-cc
+const TABLE_FUNCTION_PARAMETERS = 32;
 
 const align = (value: number, alignment: number) =>
   Math.ceil(value / alignment) * alignment;
@@ -121,7 +173,8 @@ function getFunctionPositions(module: WebAssembly.Module): number[] {
 // Connects the modules of a process. Each thread has its own instances and its
 // own function table, but the modules have the same addresses in all of them.
 export class DynamicLinker {
-  private libraries: LoadedLibrary[] = [];
+  // There are empty places after `dlclose`
+  private libraries: (LoadedLibrary | undefined)[] = [];
   // Number of libraries that were not opened by `dlopen`, the program is the last
   private initialCount = 0;
   // Symbols of the program, its libraries and the interpreter, in this order, and
@@ -129,14 +182,16 @@ export class DynamicLinker {
   // Undefined until this thread has to search for a symbol.
   private symbols: Symbols | undefined;
   private openedSymbols: Symbols | undefined;
-  // Number of libraries which have their symbols in these maps
-  private searchedCount = 0;
-  // Number of libraries that were opened by `dlopen`, and the first and the last
-  // record of them
-  private events: Int32Array;
-  // What this thread has loaded of them
-  private openedCount = 0;
-  private lastRecord = 0;
+  private state: Int32Array;
+  // Value of `state.CHANGES` that this thread knows
+  private changes = 0;
+  private isSynchronizing = false;
+  // The main thread is in a function that can fork
+  private canFork = false;
+  // Number of stack frames that are below it
+  private outerFrames = 0;
+  private isUnwinding = false;
+  private isRewinding = false;
   private base: LoadedLibrary;
   private table: WebAssembly.Table;
   private message = "";
@@ -148,6 +203,13 @@ export class DynamicLinker {
     // Called when the libraries of the process change
     private onChange: (libraries: Library[]) => void
   ) {}
+
+  private get openedLibraries(): LoadedLibrary[] {
+    return this.libraries
+      .slice(this.initialCount)
+      .filter((library) => library !== undefined)
+      .sort((a, b) => a.serial - b.serial);
+  }
 
   // Functions that the interpreter imports
   get imports(): WebAssembly.ModuleImports {
@@ -162,11 +224,20 @@ export class DynamicLinker {
       symbol: (handle: number, name: number, isFound: number) => {
         this.synchronize();
         const symbol = this.findInLibrary(this.readString(name), handle);
-        new DataView(this.memory.buffer).setInt32(isFound >>> 0, symbol ? 1 : 0, true);
+        this.words(isFound, 1)[0] = symbol ? 1 : 0;
         return symbol ? this.getAddress(symbol) : 0;
       },
       message: (buffer: number, size: number) =>
         this.writeString(this.message, buffer >>> 0, size),
+      retain: (handle: number, isPermanent: number) => this.retain(handle, isPermanent),
+      release: (handle: number) => this.release(handle),
+      unused: () => this.findUnused(),
+      close: (handle: number) => this.close(handle),
+      owner: (address: number) => this.findOwner(address >>> 0),
+      function_owner: (position: number) => this.findFunctionOwner(position),
+      fork: () => this.prepareFork(),
+      unwind: () => this.unwind(),
+      continue: () => this.continueFork(),
     };
   }
 
@@ -177,75 +248,94 @@ export class DynamicLinker {
       memoryBase: 0,
       tableBase: 0,
       info: undefined,
+      dependencies: new Set(),
       exports: instance.exports,
     };
     this.table = instance.exports["__indirect_function_table"] as WebAssembly.Table;
-    this.events = this.words(
-      (instance.exports["__dl_events"] as WebAssembly.Global).value,
-      3
-    );
+    this.state = this.words(this.getBaseAddress("__dl_state"), state.SIZE);
+  }
+
+  private getBaseAddress(name: string): number {
+    return (this.base.exports[name] as WebAssembly.Global).value;
   }
 
   // Load the libraries of the process in a new thread, before it runs
   startThread(stack: number, tls: number) {
     this.setGlobal(this.base, "__stack_pointer", stack);
     this.setGlobal(this.base, "__tls_base", tls);
-    this.loadInitial(true);
+    this.loadInitial();
+    (this.base.exports["__dl_thread_start"] as Function)();
   }
 
   // Load the libraries in a copy of a process, which has the contents already
   startFork(tls: number) {
     this.setGlobal(this.base, "__tls_base", tls);
-    this.loadInitial(false);
+    // A thread that does not exist in the copy can have it
+    this.state[state.LOCK] = 0;
+    this.loadInitial();
   }
 
-  private loadInitial(isNew: boolean) {
-    this.load(this.initialLibraries);
-    for (const library of this.libraries) this.initializeTls(library, isNew);
-
-    // The list can have less libraries than the memory has records
-    const addresses = new Set(this.libraries.map(({ memoryBase }) => memoryBase));
-    for (;;) {
-      const next = this.nextRecord;
-      if (next === 0 || !addresses.has(this.words(next)[record.MEMORY_BASE] >>> 0))
-        break;
-      this.lastRecord = next;
-      this.openedCount++;
-    }
-    this.initialCount = this.libraries.length - this.openedCount;
+  private loadInitial() {
+    const initial = this.initialLibraries.filter(({ serial }) => serial === undefined);
+    this.initialCount = initial.length;
+    for (const library of this.load(initial)) this.initializeTls(library);
+    this.synchronize();
   }
 
-  // Load the libraries that other threads have opened. A thread can only know
-  // addresses in them after it waited for the other one.
+  // Load and remove libraries that other threads have opened and closed. A thread
+  // can only know addresses in them after it waited for the other one.
   synchronize() {
-    if (this.events === undefined || this.events[0] === this.openedCount) return;
-    const count = Atomics.load(this.events, 0);
-    while (this.openedCount < count) {
-      const next = this.nextRecord;
-      const fields = this.words(next);
-      const [library] = this.load([
-        {
-          name: this.readString(fields[record.NAME]),
-          module: this.compile(
-            fields[record.DATA] >>> 0,
-            fields[record.DATA_SIZE] >>> 0
-          ),
-          memoryBase: fields[record.MEMORY_BASE] >>> 0,
-          tableBase: fields[record.TABLE_BASE] >>> 0,
-          links: this.words(fields[record.LINKS], fields[record.LINKS_COUNT]),
-        },
-      ]);
-      this.lastRecord = next;
-      this.openedCount++;
-      this.initializeTls(library, true);
+    if (this.state === undefined || this.state[state.CHANGES] === this.changes) return;
+    // Functions of the interpreter can call the kernel
+    if (this.isSynchronizing) return;
+    this.isSynchronizing = true;
+    try {
+      while (Atomics.load(this.state, state.CHANGES) !== this.changes) {
+        // No functions of the interpreter here, they could wait for other threads
+        const [removed, added] = this.withLock(() => {
+          this.changes = this.state[state.CHANGES];
+          const records = this.records;
+          const serials = new Set(records.map((fields) => fields[record.SERIAL]));
+          const removed = this.openedLibraries.filter(
+            ({ serial }) => !serials.has(serial)
+          );
+          for (const library of removed) this.remove(library);
+          const added = records
+            .filter(
+              (fields) =>
+                this.libraries[fields[record.ID]]?.serial !== fields[record.SERIAL]
+            )
+            .map((fields) => this.load([this.readRecord(fields)])[0]);
+          return [removed, added];
+        });
+        for (const library of removed) this.freeTls(library);
+        for (const library of added) this.initializeTls(library);
+      }
+    } finally {
+      this.isSynchronizing = false;
+    }
+  }
+
+  private withLock<T>(callback: () => T): T {
+    const { state: words } = this;
+    while (Atomics.compareExchange(words, state.LOCK, 0, 1) !== 0)
+      Atomics.wait(words, state.LOCK, 1);
+    try {
+      return callback();
+    } finally {
+      Atomics.store(words, state.LOCK, 0);
+      Atomics.notify(words, state.LOCK, 1);
     }
   }
 
   private start(argc: number, argv: number): number {
     this.initialCount = this.initialLibraries.length;
     this.initialize(this.load(this.allocate(this.initialLibraries)));
+    return this.run(() => this.callMain(argc, argv));
+  }
 
-    const program = this.libraries[this.libraries.length - 1].exports;
+  private callMain(argc: number, argv: number): number {
+    const program = this.libraries[this.initialCount - 1].exports;
     if (program["__main_argc_argv"])
       return (program["__main_argc_argv"] as Function)(argc, argv);
     const main = program["__main_void"] ?? program["__original_main"] ?? program["main"];
@@ -253,11 +343,94 @@ export class DynamicLinker {
     return (main as Function)(argc, argv);
   }
 
+  // `fork` saves the WebAssembly stack in the memory, so the functions return to
+  // this one. It copies the process, and both processes restore the stack.
+  private run(callback: () => number): number {
+    this.canFork = true;
+    this.outerFrames = this.getStack().length;
+    for (;;) {
+      const result = callback();
+      if (!this.isUnwinding) {
+        this.canFork = false;
+        return result;
+      }
+      this.callAsyncify("asyncify_stop_unwind");
+      this.isUnwinding = false;
+      (this.base.exports["__dl_copy_process"] as Function)();
+      this.rewind();
+    }
+  }
+
+  private callAsyncify(name: string, ...args: number[]) {
+    for (const library of this.libraries)
+      (library?.exports[name] as Function)?.(...args);
+  }
+
+  private getStack(): string[] {
+    const { stackTraceLimit } = Error as any;
+    (Error as any).stackTraceLimit = Infinity;
+    const { stack } = new Error();
+    (Error as any).stackTraceLimit = stackTraceLimit;
+    return stack.trim().split("\n");
+  }
+
+  // All functions between `run` and `fork` have to be converted with Asyncify.
+  // wasi-posix-cc gives them a name. Only Firefox limits the number of frames, then
+  // this does not see the first ones.
+  private prepareFork(): forkState {
+    if (this.isRewinding) {
+      this.callAsyncify("asyncify_stop_rewind");
+      this.isRewinding = false;
+      return forkState.RETURNED;
+    }
+    if (!this.canFork || this.isUnwinding) return forkState.IMPOSSIBLE;
+    const stack = this.getStack();
+    const frames = stack
+      .slice(0, stack.length - this.outerFrames)
+      .filter((frame) => frame.includes("wasm-function["));
+    // The first one is `fork`
+    return frames.slice(1).every((frame) => /\.fork\b/.test(frame))
+      ? forkState.POSSIBLE
+      : forkState.IMPOSSIBLE;
+  }
+
+  private unwind() {
+    this.isUnwinding = true;
+    this.callAsyncify("asyncify_start_unwind", this.getBaseAddress("__dl_fork"));
+  }
+
+  private rewind() {
+    const address = this.getBaseAddress("__dl_fork");
+    const stackPointer = this.words(address, fork.SIZE)[fork.STACK_POINTER];
+    this.setGlobal(this.base, "__stack_pointer", stackPointer);
+    this.isRewinding = true;
+    this.callAsyncify("asyncify_start_rewind", address);
+  }
+
+  // Called in the child, or for a function that wasi_posix_fork starts
+  private continueFork(): number {
+    const fields = this.words(this.getBaseAddress("__dl_fork"), fork.SIZE);
+    const child = fields[fork.CHILD];
+    // Negative arguments are not possible for a pointer
+    const argument = BigInt(fields[fork.CHILD_ARGUMENT] >>> 0);
+    const [argc, argv] = [fields[fork.ARGUMENT_COUNT], fields[fork.ARGUMENTS]];
+    if (fields[fork.BUFFER] !== 0) this.rewind();
+    return this.run(() => {
+      if (child === 0) return this.callMain(argc, argv);
+      const args = Array(TABLE_FUNCTION_PARAMETERS).fill(0n);
+      args[0] = argument;
+      this.table.get(child)(...args);
+      return 0;
+    });
+  }
+
   private find(name: string): number {
-    return this.libraries.findIndex((library) => library.name === name) + 1;
+    return this.libraries.findIndex((library) => library?.name === name) + 1;
   }
 
   private open(data: number, size: number, namePointer: number): number {
+    let library: Library | undefined;
+    let loaded: LoadedLibrary[];
     try {
       const module = this.compile(data, size);
       const info = getLibraryInfo(module);
@@ -269,33 +442,161 @@ export class DynamicLinker {
         return -1;
       }
 
-      const name = this.readString(namePointer);
-      const libraries = this.load(this.allocate([{ name, module }]));
-      this.addRecord(libraries[0], data, size);
-      this.initialize(libraries);
-      return this.libraries.length;
+      let id = this.initialCount;
+      while (this.libraries[id] !== undefined) id++;
+      [library] = this.allocate([
+        {
+          name: this.readString(namePointer),
+          module,
+          id,
+          serial: ++this.state[state.SERIAL],
+        },
+      ]);
+      loaded = this.load([library]);
+      for (const name of info.needed)
+        loaded[0].dependencies.add(this.libraries[this.find(name) - 1]);
+      this.addRecord(loaded[0], data, size);
     } catch (error) {
+      if (library !== undefined) this.freeMemory(library.memoryBase);
       this.message = `${(error as Error).message ?? error}`;
       return 0;
     }
+    this.initialize(loaded);
+    return loaded[0].id + 1;
+  }
+
+  // The functions for handles are only called by one thread at a time
+
+  private getRecord(handle: number): Int32Array | undefined {
+    this.synchronize();
+    const library = this.libraries[handle - 1];
+    return this.records.find((fields) => fields[record.SERIAL] === library?.serial);
+  }
+
+  private retain(handle: number, isPermanent: number) {
+    const fields = this.getRecord(handle);
+    if (fields === undefined) return;
+    fields[record.USERS]++;
+    if (isPermanent) fields[record.IS_PERMANENT] = 1;
+  }
+
+  private release(handle: number): number {
+    const fields = this.getRecord(handle);
+    if (fields === undefined) return this.libraries[handle - 1] === undefined ? 0 : 1;
+    if (fields[record.USERS] === 0) return 0;
+    fields[record.USERS]--;
+    return 1;
+  }
+
+  // Handle of a library that nobody needs. Libraries come before the ones that they
+  // need.
+  private findUnused(): number {
+    this.synchronize();
+    const { records } = this;
+    const used = new Set(
+      records.filter((fields) => fields[record.USERS] || fields[record.IS_PERMANENT])
+    );
+    for (const user of used)
+      for (const fields of records) {
+        const id = fields[record.ID];
+        if (user[record.DEPENDENCIES + (id >> 5)] & (1 << (id & 31))) used.add(fields);
+      }
+    const unused = records.filter((fields) => !used.has(fields)).pop();
+    return unused === undefined ? 0 : unused[record.ID] + 1;
+  }
+
+  // Other threads remove their instances in `synchronize`
+  private close(handle: number) {
+    const fields = this.getRecord(handle);
+    const library = this.libraries[handle - 1];
+    this.withLock(() => {
+      const previous = this.records.find(
+        ({ [record.NEXT]: next }) => next === fields.byteOffset
+      );
+      if (previous === undefined) this.state[state.FIRST] = fields[record.NEXT];
+      else previous[record.NEXT] = fields[record.NEXT];
+      this.changes = Atomics.add(this.state, state.CHANGES, 1) + 1;
+    });
+    this.remove(library);
+    this.freeTls(library);
+    this.freeMemory(fields[record.MEMORY_BASE]);
+    this.freeMemory(fields[record.DATA]);
+    // The record is in the same block
+    this.freeMemory(fields[record.LINKS]);
+    this.reportLibraries();
+  }
+
+  // Remove the instance of this thread
+  private remove({ id, tableBase, info }: LoadedLibrary) {
+    const end = Math.min(tableBase + info.tableSize, this.table.length);
+    for (let i = tableBase; i < end; i++) this.table.set(i, null);
+    this.libraries[id] = undefined;
+    this.openedSymbols = undefined;
+  }
+
+  // Handle of a library that `dlopen` opened and that has the address, or 0
+  private findOwner(address: number): number {
+    return this.findInRecords(address, record.MEMORY_BASE, record.MEMORY_SIZE);
+  }
+
+  private findFunctionOwner(position: number): number {
+    return this.findInRecords(position, record.TABLE_BASE, record.TABLE_SIZE);
+  }
+
+  private findInRecords(value: number, start: record, size: record): number {
+    return this.withLock(() => {
+      const fields = this.records.find((fields) => {
+        const offset = value - (fields[start] >>> 0);
+        return offset >= 0 && offset < fields[size];
+      });
+      return fields === undefined ? 0 : fields[record.ID] + 1;
+    });
   }
 
   private compile(data: number, size: number): WebAssembly.Module {
     // Browsers do not compile shared memory
-    return new WebAssembly.Module(
-      new Uint8Array(this.memory.buffer, data, size).slice()
-    );
+    return new WebAssembly.Module(this.bytes(data, size).slice());
   }
 
   private allocate(libraries: Library[]): Library[] {
     let tableEnd = this.table.length;
     return libraries.map((library) => {
       const info = getLibraryInfo(library.module);
-      const tableBase = align(tableEnd, info.tableAlignment);
-      tableEnd = tableBase + info.tableSize;
+      const tableBase =
+        this.findFreeTable(info) ?? align(tableEnd, info.tableAlignment);
+      tableEnd = Math.max(tableEnd, tableBase + info.tableSize);
       const memoryBase = this.allocateMemory(info.memorySize, info.memoryAlignment);
       return { ...library, memoryBase, tableBase };
     });
+  }
+
+  // Positions of closed libraries
+  private findFreeTable(info: LibraryInfo): number | undefined {
+    const program = this.libraries[this.initialCount - 1];
+    if (program === undefined) return undefined;
+    const ranges = [program, ...this.openedLibraries]
+      .map((library) => ({
+        start: library.tableBase,
+        end: library.tableBase + library.info.tableSize,
+      }))
+      .sort((a, b) => a.start - b.start);
+    for (const [index, { end }] of ranges.entries()) {
+      const start = align(end, info.tableAlignment);
+      const next = ranges[index + 1]?.start ?? this.table.length;
+      if (start + info.tableSize <= next) return start;
+    }
+    return undefined;
+  }
+
+  private bytes(address: number, length: number): Uint8Array {
+    // A browser can be late to show that a different thread has grown the memory
+    if (address + length > this.memory.buffer.byteLength) this.memory.grow(0);
+    return new Uint8Array(this.memory.buffer, address, length);
+  }
+
+  private freeMemory(address: number) {
+    const { exports } = this.base;
+    ((exports["__wrap_free"] ?? exports["free"]) as Function)(address);
   }
 
   private allocateMemory(size: number, alignment: number): number {
@@ -306,7 +607,7 @@ export class DynamicLinker {
     const length = align(Math.max(size, 1), alignedTo);
     const address = allocate(alignedTo, length) >>> 0;
     if (address === 0) throw Error("out of memory");
-    new Uint8Array(this.memory.buffer, address, length).fill(0);
+    this.bytes(address, length).fill(0);
     return address;
   }
 
@@ -315,6 +616,7 @@ export class DynamicLinker {
     const loaded = libraries.map<LoadedLibrary>((library) => ({
       ...library,
       info: getLibraryInfo(library.module),
+      dependencies: new Set(),
     }));
     const tableEnd = Math.max(
       ...loaded.map(({ tableBase, info }) => tableBase + info.tableSize)
@@ -322,16 +624,18 @@ export class DynamicLinker {
     // One time, because it is slow when many modules use the table
     if (tableEnd > this.table.length) this.table.grow(tableEnd - this.table.length);
 
-    const first = this.libraries.length;
-    this.libraries.push(...loaded);
+    for (const [index, library] of loaded.entries()) {
+      library.id ??= index;
+      if (library.id >= MAX_LIBRARIES) throw Error("too many libraries");
+      this.libraries[library.id] = library;
+    }
     try {
       const connect = loaded.map((library) =>
         library.links ? this.instantiateLinked(library) : this.instantiate(library)
       );
       for (const connectLibrary of connect) connectLibrary?.();
     } catch (error) {
-      this.libraries.length = first;
-      this.symbols = undefined;
+      for (const library of loaded) this.remove(library);
       throw error;
     }
     return loaded;
@@ -341,15 +645,16 @@ export class DynamicLinker {
     if (this.symbols === undefined) {
       const libraries = this.libraries.slice(0, this.initialCount);
       this.symbols = new Map();
-      this.openedSymbols = new Map();
-      this.searchedCount = this.initialCount;
       this.addSymbols(this.symbols, libraries[libraries.length - 1]);
       for (const library of libraries.slice(0, -1)) this.addSymbols(this.symbols, library);
       this.addSymbols(this.symbols, this.base);
     }
-    for (; this.searchedCount < this.libraries.length; this.searchedCount++)
-      for (const [name, symbol] of this.getSymbols(this.libraries[this.searchedCount]))
-        if (!this.openedSymbols.has(name)) this.openedSymbols.set(name, symbol);
+    if (this.openedSymbols === undefined) {
+      this.openedSymbols = new Map();
+      for (const library of this.openedLibraries)
+        for (const [name, symbol] of this.getSymbols(library))
+          if (!this.openedSymbols.has(name)) this.openedSymbols.set(name, symbol);
+    }
   }
 
   private getSymbols(library: LoadedLibrary): Symbols {
@@ -366,7 +671,7 @@ export class DynamicLinker {
     for (const { name, kind } of WebAssembly.Module.exports(library.module)) {
       const position = kind === "function" ? positions[index++] : undefined;
       // Each library has its own functions of the linker
-      if (/^__(wasm_(call|apply|init)|tls_)/.test(name)) continue;
+      if (/^(__wasm_(call|apply|init)|__tls_|asyncify_)/.test(name)) continue;
       const symbol = { library, name, position };
       // Functions of wasi-libc that wasi_posix replaces
       if (library === this.base && name.startsWith("__wrap_")) {
@@ -393,7 +698,7 @@ export class DynamicLinker {
   // Returns a function that sets imported addresses, to call it when all
   // libraries have instances
   private instantiate(library: LoadedLibrary): () => void {
-    this.prepareSymbols();
+    this.openedSymbols = undefined;
     const env = this.getEnvironment(library);
     const imports: Record<string, WebAssembly.ModuleImports> = {
       env,
@@ -406,7 +711,7 @@ export class DynamicLinker {
       if (group !== "env") {
         imports[group][name] = new WebAssembly.Global({ value: "i32", mutable: true }, 0);
       } else if (!(name in env)) {
-        const symbol = this.findSymbol(name, library);
+        const symbol = this.useSymbol(name, library);
         library.links[index] = this.getLink(name, symbol);
         env[name] =
           symbol?.library.exports?.[symbol.name] ??
@@ -418,16 +723,22 @@ export class DynamicLinker {
     return () =>
       list.forEach(({ module: group, name }, index) => {
         if (group === "env") return;
-        const symbol = this.findSymbol(name, library);
+        const symbol = this.useSymbol(name, library);
         if (symbol === undefined) return;
         library.links[index] = this.getAddress(symbol);
         (imports[group][name] as WebAssembly.Global).value = library.links[index];
       });
   }
 
+  private useSymbol(name: string, library: LoadedLibrary): LibrarySymbol | undefined {
+    const symbol = this.findSymbol(name, library);
+    if (symbol !== undefined) library.dependencies.add(symbol.library);
+    return symbol;
+  }
+
   private getLink(name: string, symbol: LibrarySymbol | undefined): number {
     if (symbol === undefined) return link.MISSING;
-    if (symbol.library !== this.base) return this.libraries.indexOf(symbol.library);
+    if (symbol.library !== this.base) return symbol.library.id;
     return symbol.name === name ? link.INTERPRETER : link.REPLACED;
   }
 
@@ -463,46 +774,82 @@ export class DynamicLinker {
       if (found === undefined) {
         const symbol = this.findSymbol(name, library);
         if (symbol === undefined) throw Error(`undefined symbol: ${name}`);
+        this.keepForLibrary(library, symbol.library);
         found = symbol.library.exports[symbol.name] as Function;
       }
       return found(...args);
     };
   }
 
+  // The library uses a symbol of one that is possibly not in its list
+  private keepForLibrary(library: LoadedLibrary, used: LoadedLibrary) {
+    if (used.serial === undefined || used === library) return;
+    this.withLock(() => {
+      const { records } = this;
+      const find = ({ serial }: LoadedLibrary) =>
+        records.find((fields) => fields[record.SERIAL] === serial);
+      const user = find(library);
+      if (user === undefined) find(used)[record.IS_PERMANENT] = 1;
+      else user[record.DEPENDENCIES + (used.id >> 5)] |= 1 << (used.id & 31);
+    });
+  }
+
   // For the first thread that loads the libraries
   private initialize(libraries: LoadedLibrary[]) {
     for (const { exports } of libraries)
       (exports["__wasm_apply_data_relocs"] as Function)?.();
-    for (const library of libraries) this.initializeTls(library, true);
-    this.onChange(
-      this.libraries.map(({ name, module, memoryBase, tableBase, links }) => ({
-        name,
-        module,
-        memoryBase,
-        tableBase,
-        links,
-      }))
-    );
+    for (const library of libraries) this.initializeTls(library);
+    this.reportLibraries();
     for (const { exports } of libraries)
       (exports["__wasm_call_ctors"] as Function)?.();
   }
 
-  private initializeTls(library: LoadedLibrary, isNew: boolean) {
+  // For new threads and copies of this process
+  private reportLibraries() {
+    const initial = this.libraries.slice(0, this.initialCount);
+    this.onChange(
+      [...initial, ...this.openedLibraries].map(
+        ({ name, module, memoryBase, tableBase, links, serial }) => ({
+          name,
+          module,
+          memoryBase,
+          tableBase,
+          links,
+          serial,
+        })
+      )
+    );
+  }
+
+  // Address and serial number of the thread-local variables, see `tls` in dl.c
+  private getTls({ id }: LoadedLibrary): Int32Array {
+    const address = (this.base.exports["__dl_tls"] as Function)() >>> 0;
+    return this.words(address + 8 * id, 2);
+  }
+
+  private freeTls(library: LoadedLibrary) {
+    const tls = this.getTls(library);
+    if (tls[0] === 0 || tls[1] !== library.serial) return;
+    this.freeMemory(tls[0]);
+    tls.fill(0);
+  }
+
+  private initializeTls(library: LoadedLibrary) {
     const { exports } = library;
     const size = (exports["__tls_size"] as WebAssembly.Global)?.value;
     if (!size) return;
 
-    const addresses = (this.base.exports["__dl_tls"] as Function)() >>> 2;
-    const index = addresses + this.libraries.indexOf(library);
-    const memory = () => new Uint32Array(this.memory.buffer);
-    if (!isNew) {
-      this.setGlobal(library, "__tls_base", memory()[index]);
+    const serial = library.serial ?? 0;
+    const tls = this.getTls(library);
+    // In a copy of a process
+    if (tls[0] !== 0 && tls[1] === serial) {
+      this.setGlobal(library, "__tls_base", tls[0]);
       return;
     }
     const alignment = (exports["__tls_align"] as WebAssembly.Global).value;
-    const address = this.allocateMemory(size, alignment);
-    memory()[index] = address;
-    (exports["__wasm_init_tls"] as Function)(address);
+    tls[0] = this.allocateMemory(size, alignment);
+    tls[1] = serial;
+    (exports["__wasm_init_tls"] as Function)(tls[0]);
   }
 
   // A symbol that the library uses
@@ -518,7 +865,7 @@ export class DynamicLinker {
   // A symbol of a library or of one that it needs, or of all without a handle
   private findInLibrary(name: string, handle: number): LibrarySymbol | undefined {
     const first = this.libraries[handle - 1];
-    if (first === undefined) return this.findSymbol(name);
+    if (first === undefined) return handle > 0 ? undefined : this.findSymbol(name);
 
     const libraries = new Set([first]);
     for (const library of libraries) {
@@ -541,18 +888,39 @@ export class DynamicLinker {
     (exports[name] as WebAssembly.Global).value = value;
   }
 
-  // 0 if there is none
-  private get nextRecord(): number {
-    return this.openedCount === 0
-      ? this.events[1]
-      : this.words(this.lastRecord)[record.NEXT];
+  private words(address: number, length: number): Int32Array {
+    const { buffer, byteOffset } = this.bytes(address >>> 0, 4 * length);
+    return new Int32Array(buffer, byteOffset, length);
   }
 
-  private words(address: number, length: number = record.SIZE): Int32Array {
-    return new Int32Array(this.memory.buffer, address >>> 0, length);
+  // Libraries that are opened now
+  private get records(): Int32Array[] {
+    const records: Int32Array[] = [];
+    for (let next = this.state[state.FIRST]; next !== 0; ) {
+      const fields = this.words(next, record.SIZE);
+      records.push(fields);
+      next = fields[record.NEXT];
+    }
+    return records;
   }
 
-  private addRecord(library: Library, data: number, size: number) {
+  private readRecord(fields: Int32Array): Library {
+    const serial = fields[record.SERIAL];
+    const known = this.initialLibraries.find((library) => library.serial === serial);
+    return {
+      name: this.readString(fields[record.NAME]),
+      module:
+        known?.module ??
+        this.compile(fields[record.DATA] >>> 0, fields[record.DATA_SIZE]),
+      memoryBase: fields[record.MEMORY_BASE] >>> 0,
+      tableBase: fields[record.TABLE_BASE],
+      links: this.words(fields[record.LINKS], fields[record.LINKS_COUNT]).slice(),
+      id: fields[record.ID],
+      serial,
+    };
+  }
+
+  private addRecord(library: LoadedLibrary, data: number, size: number) {
     const name = new TextEncoder().encode(library.name);
     const linksSize = 4 * library.links.length;
     const linksAddress = this.allocateMemory(
@@ -562,33 +930,40 @@ export class DynamicLinker {
     this.words(linksAddress, library.links.length).set(library.links);
     const address = linksAddress + linksSize;
     const nameAddress = address + 4 * record.SIZE;
-    new Uint8Array(this.memory.buffer, nameAddress).set(name);
-    const fields = this.words(address);
+    this.bytes(nameAddress, name.length).set(name);
+    const fields = this.words(address, record.SIZE);
     fields[record.DATA] = data;
     fields[record.DATA_SIZE] = size;
     fields[record.NAME] = nameAddress;
     fields[record.MEMORY_BASE] = library.memoryBase;
+    fields[record.MEMORY_SIZE] = library.info.memorySize;
     fields[record.TABLE_BASE] = library.tableBase;
+    fields[record.TABLE_SIZE] = library.info.tableSize;
     fields[record.LINKS] = linksAddress;
     fields[record.LINKS_COUNT] = library.links.length;
+    fields[record.ID] = library.id;
+    fields[record.SERIAL] = library.serial;
 
-    const events = this.events;
-    if (events[0] === 0) events[1] = address;
-    else this.words(events[2])[record.NEXT] = address;
-    events[2] = address;
-    this.lastRecord = address;
-    this.openedCount++;
-    Atomics.add(events, 0, 1);
+    this.withLock(() => {
+      const last = this.records.pop();
+      if (last === undefined) this.state[state.FIRST] = address;
+      else last[record.NEXT] = address;
+      this.changes = Atomics.add(this.state, state.CHANGES, 1) + 1;
+    });
+    for (const dependency of library.dependencies)
+      this.keepForLibrary(library, dependency);
+    library.dependencies.clear();
   }
 
   private readString(address: number): string {
-    const bytes = new Uint8Array(this.memory.buffer);
     const start = address >>> 0;
-    return new TextDecoder().decode(bytes.slice(start, bytes.indexOf(0, start)));
+    let end = start;
+    while (this.bytes(end, 1)[0] !== 0) end++;
+    return new TextDecoder().decode(this.bytes(start, end - start).slice());
   }
 
   private writeString(text: string, address: number, size: number) {
     const bytes = new TextEncoder().encode(text).subarray(0, size - 1);
-    new Uint8Array(this.memory.buffer).set([...bytes, 0], address);
+    this.bytes(address, bytes.length + 1).set([...bytes, 0]);
   }
 }

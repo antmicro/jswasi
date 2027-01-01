@@ -31,7 +31,8 @@ const exported = (name: string, kind: number, index: number) => [...text(name), 
 
 const EVENTS = 64;
 const TLS = 128;
-const HEAP = 1024;
+const FREED = 384;
+const HEAP = 4096;
 
 // Memory from HEAP and the other addresses, and functions `base` (1) and
 // `__wrap_replaced` (2), which has to be used for `replaced` (3)
@@ -39,7 +40,7 @@ const INTERPRETER = new WebAssembly.Module(
   assemble(
     TYPES,
     section(2, list([MEMORY])),
-    section(3, list([[1], [0], [0], [0], [0]])),
+    section(3, list([[1], [0], [0], [0], [0], [1]])),
     section(4, list([[0x70, 0, 8]])),
     section(6, list([
       [I32, 1, ...constant(0), END],
@@ -51,20 +52,24 @@ const INTERPRETER = new WebAssembly.Module(
       exported("__indirect_function_table", 1, 0),
       exported("__stack_pointer", 3, 0),
       exported("__tls_base", 3, 1),
-      exported("__dl_events", 3, 3),
+      exported("__dl_state", 3, 3),
       exported("aligned_alloc", 0, 0),
       exported("__dl_tls", 0, 1),
       exported("base", 0, 2),
       exported("__wrap_replaced", 0, 3),
       exported("replaced", 0, 4),
+      exported("__dl_thread_start", 0, 1),
+      exported("free", 0, 5),
     ])),
-    section(9, list([[0, ...constant(1), END, ...list([[0], [1], [2], [3], [4]])]])),
+    section(9, list([[0, ...constant(1), END, ...list([[0], [1], [2], [3], [4], [5]])]])),
     code(
       // heap += size
       [0x23, 2, 0x23, 2, 0x20, 1, 0x6a, 0x24, 2],
-      constant(TLS), constant(1), constant(2), constant(3)
+      constant(TLS), constant(1), constant(2), constant(3),
+      // Write the address
+      [...constant(FREED), 0x20, 0, 0x36, 2, 0, ...constant(0)]
     ),
-    functions([1, 2, 3, 4, 5])
+    functions([1, 2, 3, 4, 5, 2, 6])
   )
 );
 
@@ -112,6 +117,7 @@ const library = (name: string, callee: string, needed: string[] = []) =>
 describe("Test the dynamic linker", () => {
   let memory: WebAssembly.Memory;
   let libraries: Library[];
+  let file: number;
   const onChange = jest.fn((changed: Library[]) => {
     libraries = changed;
   });
@@ -132,8 +138,10 @@ describe("Test the dynamic linker", () => {
   const symbol = (imports: Record<string, Function>, name: string, handle = 0) =>
     imports.symbol(handle, writeName(name), 256);
   const dlopen = (imports: Record<string, Function>, name: string, bytes: Uint8Array) => {
-    writeBytes(bytes, 65536);
-    return imports.open(65536, bytes.length, writeName(name));
+    // Other threads read the file later
+    file += 4096;
+    writeBytes(bytes, file);
+    return imports.open(file, bytes.length, writeName(name));
   };
   const program = (bytes: Uint8Array): Library => ({
     name: "program",
@@ -142,6 +150,7 @@ describe("Test the dynamic linker", () => {
 
   beforeEach(() => {
     memory = new WebAssembly.Memory({ initial: 3, maximum: 10, shared: true });
+    file = 65536;
     onChange.mockClear();
   });
 
@@ -238,5 +247,69 @@ describe("Test the dynamic linker", () => {
     expect(new Int32Array(memory.buffer)[64]).toBe(0);
     symbol(imports, "one");
     expect(new Int32Array(memory.buffer)[64]).toBe(1);
+  });
+
+  test("Closed library should be removed from all threads", () => {
+    const first = open([program(library("one", "base"))]);
+    first.imports.start(1, 0);
+    const second = open(libraries);
+    second.linker.startThread(0, 0);
+
+    const two = dlopen(first.imports, "libtwo.so", library("two", "one"));
+    first.imports.retain(two, 0);
+    first.imports.retain(two, 0);
+    const three = dlopen(
+      first.imports, "libthree.so", library("three", "two", ["libtwo.so"])
+    );
+    first.imports.retain(three, 0);
+    const pointer = symbol(first.imports, "call_two", two);
+    const end = first.table.length;
+    second.linker.synchronize();
+    const data = symbol(first.imports, "data", two);
+    expect(first.imports.owner(data)).toBe(two);
+    expect(first.imports.function_owner(pointer)).toBe(two);
+    expect(first.imports.owner(8)).toBe(0);
+
+    expect(first.imports.release(two)).toBe(1);
+    expect(first.imports.release(two)).toBe(1);
+    // The other library needs it
+    expect(first.imports.unused()).toBe(0);
+    expect(first.imports.release(three)).toBe(1);
+    expect(first.imports.unused()).toBe(three);
+    first.imports.close(three);
+    expect(first.imports.unused()).toBe(two);
+    first.imports.close(two);
+    expect(new Int32Array(memory.buffer)[FREED / 4]).not.toBe(0);
+    expect(first.imports.unused()).toBe(0);
+    expect(first.imports.release(two)).toBe(0);
+    expect(libraries.map(({ name }) => name)).toEqual(["program"]);
+
+    expect(first.table.get(pointer)).toBeNull();
+    expect(second.table.get(pointer)).not.toBeNull();
+    second.linker.synchronize();
+    expect(second.table.get(pointer)).toBeNull();
+
+    // A new library gets the same place
+    expect(dlopen(first.imports, "libfour.so", library("four", "base"))).toBe(two);
+    expect(first.table.length).toBe(end);
+    expect(symbol(first.imports, "call_four", two)).toBe(pointer);
+    second.linker.synchronize();
+    expect(second.table.get(pointer)()).toBe(1);
+  });
+
+  test("Permanent library should not be removed", () => {
+    const { imports } = open([program(library("one", "base"))]);
+    imports.start(1, 0);
+    const handle = dlopen(imports, "libtwo.so", library("two", "one"));
+    imports.retain(handle, 1);
+    expect(imports.release(handle)).toBe(1);
+    expect(imports.unused()).toBe(0);
+  });
+
+  test("Fork should fail outside of the main function", () => {
+    const { imports } = open([program(library("one", "base"))]);
+    expect(imports.fork()).toBe(0);
+    imports.start(1, 0);
+    expect(imports.fork()).toBe(0);
   });
 });
