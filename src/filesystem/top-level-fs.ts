@@ -150,7 +150,7 @@ export class TopLevelFs {
                   ? desc.getPath().lastIndexOf("/")
                   : desc.getPath().lastIndexOf("/", lastSeparator + index - 1);
               let leftPath = rpath.slice(0, __index + 1);
-              if (err === constants.WASI_ESUCCESS) {
+              if (index === -1) {
                 __path = leftPath.concat(content);
               } else {
                 let rightPath = rpath.slice(lastSeparator + index);

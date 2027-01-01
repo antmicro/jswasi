@@ -145,7 +145,7 @@ export class VirtualFilesystem implements Filesystem {
 
   async open(
     path: string,
-    _dirflags: LookupFlags,
+    dirflags: LookupFlags,
     oflags: OpenFlags,
     fs_rights_base: Rights,
     fs_rights_inheriting: Rights,
@@ -184,10 +184,14 @@ export class VirtualFilesystem implements Filesystem {
             this.virtualFs._iNodeMgr
           );
         } else {
+          // The caller follows a symlink and checks its target
+          const isFollowed =
+            dirflags & constants.WASI_LOOKUPFLAGS_SYMLINK_FOLLOW &&
+            navigated.target instanceof vfs.Symlink;
           if (
             (navigated.target instanceof vfs.File ||
               navigated.target instanceof vfs.Symlink) &&
-            !(oflags & constants.WASI_O_DIRECTORY)
+            (isFollowed || !(oflags & constants.WASI_O_DIRECTORY))
           ) {
             desc = new VirtualFilesystemFileDescriptor(
               fdflags,

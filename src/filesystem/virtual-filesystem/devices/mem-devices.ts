@@ -60,7 +60,7 @@ export class MemoryDeviceDriver implements DeviceDriver {
   }
 }
 
-class VirtualNullDescriptor
+export class VirtualNullDescriptor
   extends AbstractVirtualDeviceDescriptor
   implements VirtualFilesystemDescriptor
 {

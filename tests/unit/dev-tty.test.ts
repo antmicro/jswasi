@@ -31,5 +31,9 @@ test("Terminal device should depend on the process", async () => {
   expect(await open(1)).toBe(WASI_ESUCCESS);
   expect(opened).toEqual([1]);
   expect(await open(2)).toBe(WASI_ENXIO);
+  const info = await tfs.open("/dev/tty", 0, 0, 0, 0n, 0n, 2);
+  expect((await info.desc.getFilestat()).filestat.filetype).toBe(
+    constants.WASI_FILETYPE_CHARACTER_DEVICE
+  );
   expect(await open(-1)).toBe(WASI_ENXIO);
 });

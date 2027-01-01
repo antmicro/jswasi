@@ -9,7 +9,7 @@ import {
 } from "./../virtual-filesystem.js";
 
 import { basename } from "../../../utils.js";
-import { minor as memMinor } from "./mem-devices.js";
+import { minor as memMinor, VirtualNullDescriptor } from "./mem-devices.js";
 import {
   OpenFlags,
   LookupFlags,
@@ -126,6 +126,14 @@ export class DeviceFilesystem extends VirtualFilesystem {
     }
 
     if (navigated.target._metadata.isCharacterDevice()) {
+      // Only to look at the file: the device can be missing
+      if (fs_rights_base === 0n) {
+        const desc = new VirtualNullDescriptor(
+          fdflags, fs_rights_base, fs_rights_inheriting, navigated.target
+        );
+        return { err: constants.WASI_ESUCCESS, index: -1, desc };
+      }
+
       let [major_, minor_] = vfs.unmkDev(navigated.target._metadata.rdev);
 
       if (major_ === major.MAJ_TTY) {
