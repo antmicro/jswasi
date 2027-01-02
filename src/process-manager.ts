@@ -446,8 +446,11 @@ export default class ProcessManager {
   // Starting a worker takes longer than everything else that is needed to start
   // a process, so some of them are always ready
   private takeWorker(): Worker {
-    while (this.spareWorkers.length <= SPARE_WORKERS)
-      this.spareWorkers.push(new Worker(this.scriptName, { type: "module" }));
+    while (this.spareWorkers.length <= SPARE_WORKERS) {
+      const worker = new Worker(this.scriptName, { type: "module" });
+      worker.postMessage(["clock", performance.timeOrigin]);
+      this.spareWorkers.push(worker);
+    }
     return this.spareWorkers.shift();
   }
 

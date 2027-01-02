@@ -1,4 +1,5 @@
 import * as utils from "../../src/utils";
+import * as constants from "../../src/constants";
 import { describe, test, expect } from "@jest/globals";
 
 describe("arraysEqual", () => {
@@ -200,5 +201,17 @@ describe("encodeBytes", () => {
     // The low surrogate of U+1F480 is U+DC80
     expect("\u{1f480}".charCodeAt(1)).toBe(0xdc80);
     expect(encode("\u{1f480}\udc80")).toEqual([0xf0, 0x9f, 0x92, 0x80, 0x80]);
+  });
+});
+
+describe("now", () => {
+  const read = () => Number(utils.now(constants.WASI_CLOCK_MONOTONIC, 0n)) / 1e6;
+
+  test("uses the monotonic clock of the kernel", () => {
+    // The kernel started 5 seconds before this worker
+    utils.setClockOrigin(performance.timeOrigin - 5000);
+    expect(Math.abs(read() - performance.now() - 5000)).toBeLessThan(50);
+    utils.setClockOrigin(performance.timeOrigin);
+    expect(Math.abs(read() - performance.now())).toBeLessThan(50);
   });
 });

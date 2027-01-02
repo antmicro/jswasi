@@ -14,7 +14,7 @@ const globals = globalThis as any;
 class DummyWorker {
   static messages: any[] = [];
   postMessage(message: any) {
-    DummyWorker.messages.push(message);
+    if (message[0] !== "clock") DummyWorker.messages.push(message);
   }
   terminate() {}
 }

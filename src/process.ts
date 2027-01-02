@@ -253,7 +253,9 @@ onmessage = async (e) => {
   if (!started) {
     let framebuffer: SharedArrayBuffer | undefined;
     let segments: SharedArrayBuffer | undefined;
-    if (e.data[0] === "start") {
+    if (e.data[0] === "clock") {
+      utils.setClockOrigin(e.data[1]);
+    } else if (e.data[0] === "start") {
       started = true;
       [, mod, myself, programArgs, env, memoryInfo, signalState, framebuffer, segments, waitState, libraries] = e.data;
       openFramebuffer(framebuffer);

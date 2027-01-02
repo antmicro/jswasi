@@ -523,7 +523,7 @@ describe("Test fork", () => {
     messages = [];
     globals.Worker = class {
       postMessage(message: any[]) {
-        messages.push(message);
+        if (message[0] !== "clock") messages.push(message);
       }
       terminate() {}
     };

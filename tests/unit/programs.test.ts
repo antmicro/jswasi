@@ -66,8 +66,9 @@ describe("Test shared libraries", () => {
   beforeEach(async () => {
     parent = (await spawn("/program")) as number;
     messages.length = 0;
-    (globalThis as any).Worker.prototype.postMessage = (message: any) =>
-      messages.push(message);
+    (globalThis as any).Worker.prototype.postMessage = (message: any) => {
+      if (message[0] !== "clock") messages.push(message);
+    };
     for (const directory of ["/usr", "/usr/lib", "/libraries"])
       await tfs.createDir(directory);
     await install("/program", library("libone.so", "ld-jswasi.so"));

@@ -73,10 +73,17 @@ export const lowerTime = () => (Date.now() & 0x7fffffff) || 1;
 export const elapsedLowerTime = (since: number) =>
   (Date.now() - since) & 0x7fffffff;
 
+// The clock of each worker starts with the worker, but the monotonic clock has to
+// be the same in all processes: it is that of the kernel
+let clockOffset = 0;
+export function setClockOrigin(kernelTimeOrigin: number) {
+  clockOffset = performance.timeOrigin - kernelTimeOrigin;
+}
+
 export function now(clockId: number, cpuTimeStart: bigint): bigint {
   switch (clockId) {
     case constants.WASI_CLOCK_MONOTONIC:
-      return msToNs(performance.now());
+      return msToNs(performance.now() + clockOffset);
     case constants.WASI_CLOCK_REALTIME:
       return msToNs(Date.now());
     case constants.WASI_CLOCK_PROCESS_CPUTIME_ID:
